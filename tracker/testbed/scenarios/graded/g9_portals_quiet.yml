@@ -4,6 +4,9 @@
 # the queue as much as the portals. Alpha returns through the same portal once
 # and exits 1,000 blocks away the second time; Bravo makes one trip.
 durationSec: 900
+# Known portals (overworld blocks), standing in for elgeis's public Nelt list.
+# Read by the scorer only; the server ignores the key.
+portals: [[296, 296], [-1200, 896], [700, 700]]
 pregenRadius: 12
 warmupSec: 180
 actors:

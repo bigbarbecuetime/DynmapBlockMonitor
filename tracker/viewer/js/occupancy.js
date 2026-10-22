@@ -89,6 +89,9 @@ window.DV = window.DV || {};
     enter: 0.004,       // visible -> hidden at the same chunk
     exit: 0.06,         // hidden -> visible near the hidden position
     hiddenSpread: 24,   // chunks per step the hidden layer diffuses (nether walking is 8x)
+    portals: null,      // [[x, z], ...] known portals, overworld blocks (see PORTALS)
+    portalReach: 2,     // chunks round a portal counted as "at" it
+    enterPortal: 0.2, enterAway: 0.0005, exitPortal: 0.5, exitAway: 0.005, portalHiddenCost: 0,
     hiddenLoginShare: 0.05,
     hiddenCost: 0.6,    // nats per step charged for being hidden rather than visible somewhere explained
     solo: {             // settings for a stretch with one name online (see runSegment)
@@ -755,6 +758,11 @@ window.DV = window.DV || {};
     }
 
     var teleport = o.teleport, tauNow = o.tau, coupleNow = o.couple;
+    /* With known portals the hidden state can only be reached at one, which
+       does the job hiddenCost does without them (keeping a group's spare
+       chains from draining into it), so it is not charged twice: g9's trips
+       went from P(elsewhere) 0.00 to 0.18 against 0.01 at home. */
+    var hiddenCost = o.portals && o.portals.length ? o.portalHiddenCost : o.hiddenCost;
 
     // Log-likelihood ratio, visible-at-cell vs hidden, for a chain at step st,
     // against the others' coverage already in uIn/uAll/v0/v1/vt.
@@ -820,7 +828,7 @@ window.DV = window.DV || {};
       for (k = 0; k < N; k++) {
         // Away from renders g is the idle baseline and the mixture term is zero.
         var g = G0[k] + tmpA[k] - G1[k], mix = Math.abs(g - gBase) < 1e-9 ? 0 : (g > 30 ? g + Math.log(odds) : Math.log(1 + odds * Math.exp(g))) - base;
-        out[k] = tauNow * (out[k] + mix) + o.hiddenCost;
+        out[k] = tauNow * (out[k] + mix) + hiddenCost;
       }
       return out;
     }
@@ -876,11 +884,36 @@ window.DV = window.DV || {};
     }
     var velA = L > 1 ? new Float64Array(N) : null, velB = L > 1 ? new Float64Array(N) : null;
 
+    /* PORTALS. The nether is entered and left only through portals. With a
+       list of known ones (o.portals, overworld block coordinates -- on elgeis
+       the public Nelt list), going "elsewhere" is likely within portalReach
+       chunks of one (enterPortal) and unlikely away from them (enterAway:
+       private base portals are not listed), and the hidden layer comes back
+       out at portals (exitPortal) far more than elsewhere (exitAway). Without
+       a list both are the flat o.enter / o.exit. */
+    var enterK = new Float64Array(N).fill(o.enter), exitK = new Float64Array(N).fill(o.exit), stayK = new Float64Array(N);
+    if (o.portals && o.portals.length) {
+      enterK.fill(o.enterAway); exitK.fill(o.exitAway);
+      o.portals.forEach(function (pt) {
+        var pcx = Math.floor(pt[0] / 16), pcz = Math.floor(pt[1] / 16), rr = o.portalReach;
+        for (var dz = -rr; dz <= rr; dz++) for (var dx = -rr; dx <= rr; dx++) {
+          var kp = sp.index(pcx + dx, pcz + dz);
+          if (kp >= 0) { enterK[kp] = o.enterPortal; exitK[kp] = o.exitPortal; }
+        }
+      });
+    }
+    function refreshStay() { for (var k = 0; k < N; k++) stayK[k] = 1 - enterK[k] - teleport; }
+    var stayFor = -1;   // teleport changes between sweeps; stayK follows it
+    function stay() { if (stayFor !== teleport) { refreshStay(); stayFor = teleport; } return stayK; }
+    var preV = new Float64Array(NV), hx = new Float64Array(N);
+
     // One transition, forward, and its transpose (the blurs are symmetric).
-    function transition(v, h, outV, outH) {
-      var k, tot = sum(v), stayVis = 1 - o.enter - teleport;
+    function transition(v0, h, outV, outH) {
+      // Staying visible is per chunk (portals), so it is applied up front.
+      var k, l, tot = sum(v0), stayVis = 1, sk = stay(), v = preV;
+      for (l = 0; l < L; l++) for (k = 0; k < N; k++) v[l * N + k] = v0[l * N + k] * sk[k];
       outV.fill(0); outH.fill(0);
-      var S = layer(v, 0), oS = layer(outV, 0), vis = L > 1 ? collapse(v, velA) : v;
+      var S = layer(v, 0), oS = layer(outV, 0), vis;
       var stillShare = L > 1 ? 1 - o.velGo : 1;
       for (var j = 0; j < o.move.length; j++) sp.blurAdd(S, o.move[j][0], stayVis * stillShare * o.move[j][1], oS);
       if (L > 1) {
@@ -894,16 +927,18 @@ window.DV = window.DV || {};
           shiftAdd(velA, DIRS[d - 1][0], DIRS[d - 1][1], stayVis, layer(outV, d));
           for (k = 0; k < N; k++) oS[k] += stayVis * o.velStop * M[k];
         }
-        vis = collapse(v, velA);
       }
+      vis = L > 1 ? collapse(v0, velA) : v0;
       var tp = teleport * tot / N;
-      for (k = 0; k < N; k++) { oS[k] += tp; outH[k] += o.enter * vis[k]; }
-      sp.blurAdd(h, 0, (1 - o.exit) * 0.5, outH);
-      sp.blurAdd(h, o.hiddenSpread, (1 - o.exit) * 0.5, outH);
-      sp.blurAdd(h, 2, o.exit, oS);
+      for (k = 0; k < N; k++) { oS[k] += tp; outH[k] += enterK[k] * vis[k]; }
+      for (k = 0; k < N; k++) hx[k] = h[k] * (1 - exitK[k]);
+      sp.blurAdd(hx, 0, 0.5, outH);
+      sp.blurAdd(hx, o.hiddenSpread, 0.5, outH);
+      for (k = 0; k < N; k++) hx[k] = h[k] * exitK[k];
+      sp.blurAdd(hx, 2, 1, oS);
     }
     function transitionT(v, h, outV, outH) {
-      var k, stayVis = 1 - o.enter - teleport;
+      var k, stayVis = 1, sk = stay();
       outV.fill(0); outH.fill(0);
       var S = layer(v, 0), oS = layer(outV, 0), stillShare = L > 1 ? 1 - o.velGo : 1;
       for (var j = 0; j < o.move.length; j++) sp.blurAdd(S, o.move[j][0], stayVis * stillShare * o.move[j][1], oS);
@@ -923,11 +958,15 @@ window.DV = window.DV || {};
         }
         for (d = 1; d <= D; d++) { var Mo = layer(outV, d); for (k = 0; k < N; k++) Mo[k] += stayVis * o.velStop * S[k]; }
       }
-      // Teleport and nether entry are open to every visible layer.
-      for (var l = 0; l < L; l++) { var Ol = layer(outV, l); for (k = 0; k < N; k++) Ol[k] += tp + o.enter * eh[k]; }
-      sp.blurAdd(h, 0, (1 - o.exit) * 0.5, outH);
-      sp.blurAdd(h, o.hiddenSpread, (1 - o.exit) * 0.5, outH);
-      sp.blurAdd(S, 2, o.exit, outH);
+      // Staying (scaled up front in transition), teleport and nether entry, for every visible layer.
+      for (var l = 0; l < L; l++) { var Ol = layer(outV, l); for (k = 0; k < N; k++) Ol[k] = Ol[k] * sk[k] + tp + enterK[k] * eh[k]; }
+      hx.fill(0);
+      sp.blurAdd(h, 0, 0.5, hx);
+      sp.blurAdd(h, o.hiddenSpread, 0.5, hx);
+      for (k = 0; k < N; k++) outH[k] = hx[k] * (1 - exitK[k]);
+      hx.fill(0);
+      sp.blurAdd(S, 2, 1, hx);
+      for (k = 0; k < N; k++) outH[k] += hx[k] * exitK[k];
     }
 
     /* What happens between step st-1 and st: "move" while the name is on,

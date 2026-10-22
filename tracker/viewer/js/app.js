@@ -977,6 +977,8 @@
     /* The render delay is estimated by the model per two minutes of render
        time; the reviewer can pin it instead (state.occDelay, seconds). */
     var occOptions = state.occDelay ? { delayEM: false, delayMedianMs: state.occDelay * 1000, delaySigma: 0.35 } : {};
+    // The public portals (Nelt, nether coordinates): the only places "elsewhere" is entered and left.
+    if (state.portals && state.portals.length) occOptions.portals = state.portals.map(function (p) { return [p.x * 8, p.z * 8]; });
     var dataKey = [m.tiles.length, m.snapshots.length, Math.floor(m.bounds.maxMs / 60000), state.historyReady ? "h" : "m", state.occDelay || "auto"].join("|");
     var windowKey = dataKey + "|" + w.t0 + "|" + w.t1;
     /* Live mode builds on the main thread and every poll brings new data, so

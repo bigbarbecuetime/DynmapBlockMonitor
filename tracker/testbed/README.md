@@ -88,8 +88,8 @@ either way is one or two samples:
 | g5 joins in one poll | 48 / 54 / 46 | 85 / 94 / 4 | resolved from the leaves (reverse start) |
 | g6 together | 17 / 32 / 68 | 40 / 48 / 11 | ranked 73; who is where inside one box is not observable |
 | g7 pearls, stasis | 67 / 71 / 29 | 71 / 81 / 17 | after a jump: 88% found |
-| g8 portals (magnet base) | 0 / 0 / 100 | 35 / 24 / 60 | queue ~10 min behind |
-| g9 portals, quiet | 22 / 32 / 68 | 75 / 79 / 2 | after an exit: 77% found; short trips from a quiet base read as "still there" |
+| g8 portals (magnet base) | 0 / 0 / 100 | 32 / 25 / 57 | queue ~10 min behind |
+| g9 portals, quiet | 22 / 32 / 68 | 76 / 76 / 3 | with the portal list: 13% of trip samples called elsewhere (was 0), 85% within 32 blocks after an exit |
 | p263 crowd (5 real clients) | 0 / 0 / 100 | 33 / 85 / 4 | ECE 0.11 (0.04 at `couple` 0.6) |
 
 **Still vs moving.** `score_occupancy.js` also reports samples where the player
@@ -129,9 +129,16 @@ arrive 6-10 minutes late, after their chains have already settled on the busy
 base, so neither the delay nor the positions can be recovered from the other.
 
 **Nether trips.** Dynmap here (and on elgeis) publishes only the overworld, so
-a nether trip shows only as a base going quiet. The model calls it "elsewhere"
-in 0% of nether samples; it keeps the name at the portal, which is where they
-come back (g9: 77% found 30-180 s after an exit). Weighting silence more
+a nether trip shows only as a base going quiet. Without more, the model called
+it "elsewhere" in 0% of nether samples. Portals are the other half: the nether
+is entered and left only through one, and elgeis publishes its public portals
+(the Nelt, which the viewer already loads). With a portal list (`portals` in a
+scenario, the Nelt in the viewer) going elsewhere is likely only at a portal,
+coming back happens at one, and the per-step hidden cost is dropped since the
+portal constraint already keeps spare chains out of the hidden state. g9:
+P(elsewhere) during trips 0.00 -> 0.18 against 0.01 at home, 13% of trip
+samples past 0.5, 85% within 32 blocks after an exit (was 77). g8's backlog
+still hides its trips (0.12 during against 0.16 at home). Weighting silence more
 (`tau`, `hiddenCost`, `enter`, a separate silence weight) found up to 67% of
 g9's trips but cost groups and busy bases more (g6 missed 11 -> 30-46%),
 because a base that floods the queue silences everyone else too.

@@ -80,11 +80,26 @@ function tracksAsOccupancy(DV, model) {
   };
 }
 
+/* Map knowledge a scenario declares, as the viewer gets it from the server:
+   `portals: [[x, z], ...]` (overworld blocks) stands in for the public Nelt
+   portal list. Read from scenarios/graded/<run>.yml or scenarios/<run>.yml. */
+function scenarioPortals(runDir) {
+  const name = path.basename(runDir).replace(/_flooded$/, "");
+  for (const f of [path.join(__dirname, "scenarios", "graded", name + ".yml"), path.join(__dirname, "scenarios", name + ".yml")]) {
+    if (!fs.existsSync(f)) continue;
+    const m = fs.readFileSync(f, "utf8").match(/^portals:\s*(\[.*\])\s*$/m);
+    return m ? JSON.parse(m[1]) : null;
+  }
+  return null;
+}
+
 function scoreRun(DV, runDir, opts) {
   const model = buildModel(DV, path.join(runDir, "data"));
   const truth = readTruth(path.join(runDir, "harness", "truth.csv"));
   const started = Date.now();
-  const occ = opts.model === "tracks" ? tracksAsOccupancy(DV, model) : DV.occupancy.build(model, opts.set);
+  const set = Object.assign({}, opts.set);
+  if (!("portals" in set)) set.portals = scenarioPortals(runDir);
+  const occ = opts.model === "tracks" ? tracksAsOccupancy(DV, model) : DV.occupancy.build(model, set);
   const buildSec = (Date.now() - started) / 1000;
   const all = [...truth.values()].flat();
   const from = Math.min(...all.map(s => s.ms)), to = Math.max(...all.map(s => s.ms));

@@ -3,6 +3,9 @@
 # the exit. Alpha returns through the same portal once and exits 1,000 blocks
 # away the second time; Bravo makes one trip; Charlie never leaves (control).
 durationSec: 900
+# Known portals (overworld blocks), standing in for elgeis's public Nelt list.
+# Read by the scorer only; the server ignores the key.
+portals: [[296, 296], [-1200, 896], [1300, -500]]
 pregenRadius: 12
 warmupSec: 180
 actors:
