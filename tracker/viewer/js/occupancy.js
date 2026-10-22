@@ -664,8 +664,8 @@ window.DV = window.DV || {};
         for (z = 0; z < h; z++) for (x = 0; x < w; x++) {
           l = z * w + x; k = b.off + (wd.z0 + z) * b.W + wd.x0 + x;
           var cin = Math.min(0.999, P0.a[l]), crg = Math.max(0, Math.min(0.999, P0.bb[l]) - cin);
-          if (cin > 0) ci[k] += sign * Math.log(1 - cin);
-          if (cin + crg > 0) ca[k] += sign * Math.log(Math.max(1e-3, 1 - cin - crg));
+          if (cin > 0) ci[k] += sign * log1m(cin);
+          if (cin + crg > 0) ca[k] += sign * Math.max(-6.907755, log1m(cin + crg));   // log(1e-3)
           c0[k] += sign * P0.p[l]; c1[k] += sign * Math.max(0, P0.d[l] - P0.p[l]);
           ct[k] += sign * Math.max(0, Math.min(1, P0.c[l]) - Math.min(1, P0.bb[l]));
         }
@@ -674,6 +674,12 @@ window.DV = window.DV || {};
         else { r.x0 = Math.min(r.x0, wd.x0); r.z0 = Math.min(r.z0, wd.z0); r.x1 = Math.max(r.x1, wd.x1); r.z1 = Math.max(r.z1, wd.z1); }
       });
     }
+
+    /* log(1 - x) and 1 - exp(c). A diffuse belief's footprint covers whole
+       grids with tiny values, where the series is exact to 1e-12 and the
+       library calls were most of the time spent on coverage. */
+    function log1m(x) { return x < 1e-4 ? -x * (1 + x * (0.5 + x / 3)) : Math.log(1 - x); }
+    function oneMinusExp(c) { return c > -1e-4 ? -c * (1 + c * (0.5 + c / 6)) : 1 - Math.exp(c); }
 
     // The other chains' combined footprint at step st, into uIn/uAll/v0/v1/vt.
     function others(st, discount) {
@@ -685,8 +691,8 @@ window.DV = window.DV || {};
         if (!r) return;
         var b = sp.blocks[bi];
         for (var z = r.z0; z <= r.z1; z++) for (var x = r.x0, k = b.off + z * b.W + r.x0; x <= r.x1; x++, k++) {
-          var a = ci[k] < 0 ? 1 - Math.exp(ci[k]) : 0;
-          uIn[k] = a; uAll[k] = ca[k] < 0 ? Math.max(0, 1 - Math.exp(ca[k]) - a) : 0;
+          var a = ci[k] < 0 ? oneMinusExp(ci[k]) : 0;
+          uIn[k] = a; uAll[k] = ca[k] < 0 ? Math.max(0, oneMinusExp(ca[k]) - a) : 0;
           v0[k] = c0[k] > 0 ? c0[k] : 0; v1[k] = c1[k] > 0 ? c1[k] : 0; vt[k] = ct[k] > 0 ? ct[k] : 0;
         }
       });
@@ -776,19 +782,20 @@ window.DV = window.DV || {};
         G1[k] = ob * Math.log(hitProb(hIn + we1) / pIn) + nb * G1[k];
       }
       var out = llrBuf;   // used at once by update(), so one buffer serves every call
+      // box(Fin, R) + ring(Fring, R+1) + rings(Ftail, R+2..RT), regrouped as
+      // three box sums: box(Fin - Fring, R) + box(Fring - Ftail, R+1) + box(Ftail, RT).
+      for (k = 0; k < N; k++) { Fin[k] -= Fring[k]; Fring[k] -= Ftail[k]; }
       tickSum(Fin, R, tmpA);
       for (k = 0; k < N; k++) out[k] = tmpA[k] - rates.lq * missIn[k] - rates.lr * missRing[k] - rates.lt * missTail[k];
-      tickSum(Fring, R + 1, tmpA); tickSum(Fring, R, tmpB);
-      for (k = 0; k < N; k++) out[k] += tmpA[k] - tmpB[k];
-      tickSum(Ftail, RT, tmpA); tickSum(Ftail, R + 1, tmpB);
-      for (k = 0; k < N; k++) out[k] += tmpA[k] - tmpB[k];
+      tickSum(Fring, R + 1, tmpA); tickSum(Ftail, RT, tmpB);
+      for (k = 0; k < N; k++) out[k] += tmpA[k] + tmpB[k];
       /* Building and mining are something a player does some of the time, and a
          player who is not doing it looks exactly like one who is elsewhere. So
          edits are one-sided: renders at a chain's own chunks are strong evidence
          for it, their absence costs almost nothing. This is the working/idle
          mixture with the idle baseline shared with every other state. */
       sp.box(G1, 1, tmpA);
-      var odds = o.working / (1 - o.working), base = Math.log(1 + odds * Math.exp(-we - 8 * we1));
+      var odds = o.working / (1 - o.working), gBase = -we - 8 * we1, base = Math.log(1 + odds * Math.exp(gBase));
       /* hiddenCost: being in another dimension is something players do a small
          part of the time. Without a price on it, a player standing in a box
          another player already explains -- where staying and being in the
@@ -796,8 +803,9 @@ window.DV = window.DV || {};
          as a lagging walk put their belief somewhere quiet, and the group then
          listed them at ~0 when they were there two times in three. */
       for (k = 0; k < N; k++) {
-        var g = G0[k] + tmpA[k] - G1[k];
-        out[k] = tauNow * (out[k] + (g > 30 ? g + Math.log(odds) : Math.log(1 + odds * Math.exp(g))) - base) + o.hiddenCost;
+        // Away from renders g is the idle baseline and the mixture term is zero.
+        var g = G0[k] + tmpA[k] - G1[k], mix = Math.abs(g - gBase) < 1e-9 ? 0 : (g > 30 ? g + Math.log(odds) : Math.log(1 + odds * Math.exp(g))) - base;
+        out[k] = tauNow * (out[k] + mix) + o.hiddenCost;
       }
       return out;
     }
