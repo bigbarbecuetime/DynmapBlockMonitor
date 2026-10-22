@@ -121,7 +121,23 @@ the lower the coupling, the more every chain gains from sitting on a base that
 renders a lot -- and a base that floods Dynmap's queue also starves everyone
 else's renders, so quiet players have little to hold them. `couple` 0.6 -> 0.8
 moved the suite mean from 54.9 / 64.3 / 25.4 to 58.9 / 65.4 / 22.9 (g4 34 ->
-56, g6 43 -> 40, p263 calibration 0.04 -> 0.11).
+56, g6 43 -> 40, p263 calibration 0.04 -> 0.11). On g8 the base's backlog grows
+from seconds to 10+ minutes in a quarter of an hour; the quiet bases' renders
+arrive 6-10 minutes late, after their chains have already settled on the busy
+base, so neither the delay nor the positions can be recovered from the other.
+
+**Nether trips.** Dynmap here (and on elgeis) publishes only the overworld, so
+a nether trip shows only as a base going quiet. The model calls it "elsewhere"
+in 0% of nether samples; it keeps the name at the portal, which is where they
+come back (g9: 77% found 30-180 s after an exit). Weighting silence more
+(`tau`, `hiddenCost`, `enter`, a separate silence weight) found up to 67% of
+g9's trips but cost groups and busy bases more (g6 missed 11 -> 30-46%),
+because a base that floods the queue silences everyone else too.
+
+**Settings are at a plateau.** Around the defaults, `couple` 0.7-0.9, `tau`
+0.25-0.4, `hiddenCost` 0.4-0.8, `headSteps` 2, `joinGraceSteps` 2-4, `sweeps`
+7, `swap` 0.25 and `delayDrift` 0.1-0.2 all move the suite mean by under two
+points (about the sampling noise of ~700 samples) or make it worse.
 
 Two capture hazards found the hard way: pre-generating ground with Dynmap
 paused still QUEUES every generated chunk (the plugin now purges the queue
