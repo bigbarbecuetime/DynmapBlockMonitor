@@ -142,7 +142,9 @@ two players that is the gap left: g1 79/79/8 -> 79/92/8, g1b 88/88/8 -> 92/92/6,
 g2 87/90/8 -> 90/92/5, g7 71/81/17 -> 83/98/0. But a walker's renders fit any
 delay if their path is shifted in time to match, so only joins, leaves and
 other players anchor it, and the estimate cannot get there from renders
-alone. With several players or a backlog (g3, g4, g8) one delay per block is
+alone. Scoring each block's delay against the lag of any join in it (a
+joiner's first render in quiet ground) lifted g2 and g7 (87 -> 90, 71 -> 79)
+but cost g1, g1b and g6, no net gain. With several players or a backlog (g3, g4, g8) one delay per block is
 worse than the model's own mixture: delays inside one block run from seconds to
 ten minutes.
 
