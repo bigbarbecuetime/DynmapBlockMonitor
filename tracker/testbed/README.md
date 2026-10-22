@@ -136,6 +136,16 @@ come back (g9: 77% found 30-180 s after an exit). Weighting silence more
 g9's trips but cost groups and busy bases more (g6 missed 11 -> 30-46%),
 because a base that floods the queue silences everyone else too.
 
+**If the delay were known.** `oracle_delay.js` measures the true queue delay
+per two minutes from a capture's truth and pins it (`delayFixed`). For one or
+two players that is the gap left: g1 79/79/8 -> 79/92/8, g1b 88/88/8 -> 92/92/6,
+g2 87/90/8 -> 90/92/5, g7 71/81/17 -> 83/98/0. But a walker's renders fit any
+delay if their path is shifted in time to match, so only joins, leaves and
+other players anchor it, and the estimate cannot get there from renders
+alone. With several players or a backlog (g3, g4, g8) one delay per block is
+worse than the model's own mixture: delays inside one block run from seconds to
+ten minutes.
+
 **Settings are at a plateau.** Around the defaults, `couple` 0.7-0.9, `tau`
 0.25-0.4, `hiddenCost` 0.4-0.8, `headSteps` 2, `joinGraceSteps` 2-4, `sweeps`
 7, `swap` 0.25 and `delayDrift` 0.1-0.2 all move the suite mean by under two
@@ -156,6 +166,7 @@ handle, but which a portal test should not depend on.
 | `run.py` | one scripted scenario end to end, then drains the render queue |
 | `run_graded.py` | the graded scenarios in order on one slot, resuming where a batch stopped |
 | `score_occupancy.js`, `sweep_occupancy.js` | who-is-where accuracy of `viewer/js/occupancy.js` (or the old tracks), per capture or across many |
+| `oracle_delay.js` | a capture scored with the model's delay estimate and with the true delay pinned, to separate delay error from the rest |
 | `check_dashboard.js` | the viewer's probability display (map layer and "Who is where" panel, real tiles.js/panels.js) on captures: every name drawn and listed, no NaN |
 | `run_gameplay.py`, `collect_gameplay.py` | real-client sessions, one or a declared batch |
 | `portal_fixture.py` | builds the physical portal pads for `--profile portals` |

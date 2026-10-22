@@ -501,7 +501,17 @@ window.DV = window.DV || {};
       prior[j0] = Math.exp(-lw * lw / 2);
     }
     (function () { var z = 0; for (var j1 = 0; j1 < nC; j1++) z += prior[j1]; for (j1 = 0; j1 < nC; j1++) prior[j1] /= z; })();
-    function resetDelay() { Wd = []; for (var b = 0; b < nB; b++) Wd.push(Float64Array.from(prior)); }
+    function resetDelay() {
+      Wd = []; for (var b = 0; b < nB; b++) Wd.push(Float64Array.from(prior));
+      // Diagnostics (testbed/oracle_delay.js): o.delayFixed = [[blockStartMs, delayMs], ...]
+      // pins each block's delay, e.g. to the one measured from a capture's truth.
+      if (o.delayFixed) for (var b2 = 0; b2 < nB; b2++) {
+        var bs = t0 + b2 * blockMs, best = null;
+        o.delayFixed.forEach(function (d) { if (!best || Math.abs(d[0] - bs) < Math.abs(best[0] - bs)) best = d; });
+        var jb = 0; for (var j8 = 0; j8 < nC; j8++) if (Math.abs(Math.log(cands[j8] / best[1])) < Math.abs(Math.log(cands[jb] / best[1]))) jb = j8;
+        Wd[b2].fill(0); Wd[b2][jb] = 1;
+      }
+    }
     resetDelay();
     var rk = picked.map(function (tt) { return sp.index(tt.cx, tt.cz); });
     var rb = picked.map(function (tt) { return Math.max(0, Math.min(nB - 1, Math.floor((tt.renderMs - t0) / blockMs))); });
