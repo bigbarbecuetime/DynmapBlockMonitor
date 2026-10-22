@@ -1047,8 +1047,10 @@ window.DV = window.DV || {};
     var hist = new Map((v.history || []).map(function (h) { return [h.name, h]; }));
     if (!v.now.length) parts.push('<div class="empty">Nobody online at the cursor.</div>');
     else {
-      parts.push('<table class="tbl" style="margin-top:8px"><thead><tr><th>Online</th><th>Most likely at</th><th class="num">&plusmn;32</th>' +
-        '<th class="num">&plusmn;64</th><th class="num">Elsewhere</th></tr></thead><tbody>' +
+      // Short headers and the strip on its own row: the side panel is narrow.
+      parts.push('<table class="tbl" style="margin-top:8px;width:100%;table-layout:auto"><thead><tr><th>Online</th><th>Best point</th>' +
+        '<th class="num" title="probability within 32 blocks of the best point">32</th><th class="num" title="within 64 blocks">64</th>' +
+        '<th class="num" title="in another dimension">Away</th></tr></thead><tbody>' +
         v.now.map(function (n) {
           var h = hist.get(n.name), strip = "";
           if (h && h.strip.length) {
@@ -1057,7 +1059,7 @@ window.DV = window.DV || {};
                it was in another dimension. Variable certainty over time, which a
                line through the best points cannot show. */
             var W = 220, Hh = 18, t0 = h.strip[0][0], t1 = h.strip[h.strip.length - 1][0], span = Math.max(1, t1 - t0), bw = Math.max(1, W / h.strip.length);
-            strip = '<svg width="' + W + '" height="' + Hh + '" style="display:block;margin-top:3px" role="img" aria-label="certainty over the window">' +
+            strip = '<svg viewBox="0 0 ' + W + " " + Hh + '" preserveAspectRatio="none" width="100%" height="' + Hh + '" style="display:block" role="img" aria-label="certainty over the window">' +
               h.strip.map(function (s) {
                 var x = (s[0] - t0) / span * (W - bw), hv = Math.round(s[1] * (Hh - 2)), hh = Math.round(s[2] * (Hh - 2));
                 return '<rect x="' + x.toFixed(1) + '" y="' + (Hh - hv) + '" width="' + bw.toFixed(1) + '" height="' + hv + '" fill="' + ui.colour(n.name) + '"/>' +
@@ -1066,9 +1068,11 @@ window.DV = window.DV || {};
               (v.cursor >= t0 && v.cursor <= t1 ? '<line x1="' + ((v.cursor - t0) / span * W).toFixed(1) + '" x2="' + ((v.cursor - t0) / span * W).toFixed(1) + '" y1="0" y2="' + Hh + '" stroke="var(--text-1)" stroke-width="1"/>' : "") +
               "</svg>";
           }
-          return '<tr data-x="' + Math.round(n.x) + '" data-z="' + Math.round(n.z) + '" style="cursor:pointer"><td>' + sw(n.name) + esc(n.name) + strip + "</td><td>" +
+          var at = 'data-x="' + Math.round(n.x) + '" data-z="' + Math.round(n.z) + '" style="cursor:pointer"';
+          return "<tr " + at + '><td style="word-break:break-all">' + sw(n.name) + esc(n.name) + '</td><td style="white-space:nowrap">' +
             Math.round(n.x) + ", " + Math.round(n.z) + '</td><td class="num">' + pct(n.near32) + '</td><td class="num">' + pct(n.near64) +
-            '</td><td class="num">' + pct(n.hidden) + "</td></tr>";
+            '</td><td class="num">' + pct(n.hidden) + "</td></tr>" +
+            (strip ? "<tr " + at + '><td colspan="5" style="padding-top:0;border-top:0">' + strip + "</td></tr>" : "");
         }).join("") + "</tbody></table>");
     }
     parts.push('<p class="hint" style="margin:8px 12px">Each name&rsquo;s own probability, so a group lists everyone in it. ' +
