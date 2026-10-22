@@ -77,7 +77,8 @@ window.DV = window.DV || {};
     lrRatio: 0.4,       // fringe rate as a fraction of lq (0: fit freely)
     ltRatio: 0.04,      // tail rate as a fraction of lq (0: fit freely)
     working: 0.3,       // share of steps a player spends building/mining
-    couple: 0.6,        // how much of the other chains' coverage counts as explaining a render
+    couple: 0.8,        // how much of the other chains' coverage counts as explaining a render
+                        // (lower keeps groups together but pulls quiet players onto busy bases)
     sensorMap: true,    // learn a per-chunk render rate (see SENSOR MAP)
     sensorPrior: 3,     // expected renders of evidence before a chunk's own rate counts
     sensorPool: 0.25,   // weight of the 8 neighbouring chunks in a chunk's rate

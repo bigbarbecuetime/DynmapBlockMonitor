@@ -83,14 +83,14 @@ either way is one or two samples:
 | g1 solo | 42 / 58 / 42 | 79 / 79 / 8 | solo settings (below); still 100 / 100, walking 50 / 50 |
 | g1b solo, 25 min | - | 88 / 88 / 8 | still 100 / 100; the misses are walks with no renders on the way |
 | g2 two apart | 67 / 90 / 10 | 87 / 90 / 8 | ECE 0.08 |
-| g3 three apart | 10 / 13 / 87 | 72 / 87 / 8 | ECE 0.08 |
-| g4 five apart | 0 / 0 / 100 | 34 / 33 / 49 | was 5 / 4 / 84 before `headSteps`; what is left is quiet bases drifting to the busy one |
+| g3 three apart | 10 / 13 / 87 | 72 / 85 / 10 | ECE 0.08 |
+| g4 five apart | 0 / 0 / 100 | 56 / 60 / 32 | was 5 / 4 / 84 before `headSteps` and `couple` 0.8; what is left is quiet bases drifting to the busy one |
 | g5 joins in one poll | 48 / 54 / 46 | 85 / 94 / 4 | resolved from the leaves (reverse start) |
-| g6 together | 17 / 32 / 68 | 43 / 55 / 9 | ranked 70; who is where inside one box is not observable |
+| g6 together | 17 / 32 / 68 | 40 / 48 / 11 | ranked 73; who is where inside one box is not observable |
 | g7 pearls, stasis | 67 / 71 / 29 | 71 / 81 / 17 | after a jump: 88% found |
-| g8 portals (magnet base) | 0 / 0 / 100 | 32 / 29 / 60 | queue ~10 min behind |
+| g8 portals (magnet base) | 0 / 0 / 100 | 35 / 24 / 60 | queue ~10 min behind |
 | g9 portals, quiet | 22 / 32 / 68 | 75 / 79 / 2 | after an exit: 77% found; short trips from a quiet base read as "still there" |
-| p263 crowd (5 real clients) | 0 / 0 / 100 | 28 / 85 / 4 | ECE 0.04 |
+| p263 crowd (5 real clients) | 0 / 0 / 100 | 33 / 85 / 4 | ECE 0.11 (0.04 at `couple` 0.6) |
 
 **Still vs moving.** `score_occupancy.js` also reports samples where the player
 stands, mines or builds ("still") apart from walking and sprinting ("moving").
@@ -112,6 +112,16 @@ its login: the status poll lags up to 10 s and the delay has a spread. Those
 renders went to whoever was online, who then sat on the joiner's base, and every
 later name ended up one base along. `headSteps` (default 1) starts a joiner's
 chain one step before its login, mirroring `tailSteps` after a logout.
+
+**Busy bases (g4, g8).** Random ticks are per chunk, so two players in one box
+render no more than one: the physical model is the union of boxes (`couple`
+1). But under the full union a second chain in a group gains nothing in the
+shared box and wanders to stray renders (g6 43 -> 28 within 32 blocks), while
+the lower the coupling, the more every chain gains from sitting on a base that
+renders a lot -- and a base that floods Dynmap's queue also starves everyone
+else's renders, so quiet players have little to hold them. `couple` 0.6 -> 0.8
+moved the suite mean from 54.9 / 64.3 / 25.4 to 58.9 / 65.4 / 22.9 (g4 34 ->
+56, g6 43 -> 40, p263 calibration 0.04 -> 0.11).
 
 Two capture hazards found the hard way: pre-generating ground with Dynmap
 paused still QUEUES every generated chunk (the plugin now purges the queue
