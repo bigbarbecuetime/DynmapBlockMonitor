@@ -128,6 +128,7 @@ handle, but which a portal test should not depend on.
 | `run.py` | one scripted scenario end to end, then drains the render queue |
 | `run_graded.py` | the graded scenarios in order on one slot, resuming where a batch stopped |
 | `score_occupancy.js`, `sweep_occupancy.js` | who-is-where accuracy of `viewer/js/occupancy.js` (or the old tracks), per capture or across many |
+| `check_dashboard.js` | the viewer's probability display (map layer and "Who is where" panel, real tiles.js/panels.js) on captures: every name drawn and listed, no NaN |
 | `run_gameplay.py`, `collect_gameplay.py` | real-client sessions, one or a declared batch |
 | `portal_fixture.py` | builds the physical portal pads for `--profile portals` |
 | `liveness.py`, `quiet_images.py`, `seed_public_baselines.py`, `prepared_collection_resources_v1.py`, `crowd_turnover_v1.py` | runner support: watchdog, image baselines, resource guard, crowd plans |
