@@ -1,0 +1,71 @@
+# Five players at once, which is the state the production log is usually in and
+# the state every confident attribution has to survive.
+#
+# The arrangement is deliberate: two pairs and a loner. Foxtrot and Golf work
+# 30 blocks apart -- one load disc, genuinely inseparable, and the right answer
+# is two candidates rather than a name. Hotel and India are 600 apart, which the
+# estimate can separate. Juliett arrives late and leaves early, so the roster
+# edges the attribution leans on are real events rather than log boundaries.
+durationSec: 1500
+warmupSec: 90
+
+actors:
+  foxtrot:
+    name: Foxtrot
+    joinSec: 0
+    leaveSec: 1500
+    startX: 3000
+    startZ: 3000
+    legs:
+      - {type: walk, x: 3200, z: 3000, speed: 4.3}
+      - {type: mine, sec: 240, period: 4}
+      - {type: walk, x: 3200, z: 3300, speed: 4.3}
+      - {type: stand, sec: 120}
+
+  golf:
+    name: Golf
+    joinSec: 0
+    leaveSec: 1500
+    startX: 3030
+    startZ: 3000
+    legs:
+      - {type: walk, x: 3230, z: 3000, speed: 4.3}
+      - {type: build, sec: 240, period: 4}
+      - {type: walk, x: 3230, z: 3300, speed: 4.3}
+      - {type: stand, sec: 120}
+
+  hotel:
+    name: Hotel
+    joinSec: 0
+    leaveSec: 1500
+    startX: -2000
+    startZ: 2500
+    legs:
+      - {type: sprint, x: -1400, z: 2500, speed: 5.6}
+      - {type: stand, sec: 180}
+      - {type: sprint, x: -1400, z: 3100, speed: 5.6}
+      - {type: mine, sec: 120, period: 5}
+
+  india:
+    name: India
+    joinSec: 0
+    leaveSec: 900
+    startX: -2000
+    startZ: 3100
+    legs:
+      - {type: walk, x: -1600, z: 3100, speed: 4.3}
+      - {type: stand, sec: 300}
+      - {type: walk, x: -1600, z: 2700, speed: 4.3}
+
+  juliett:
+    # Joins into a busy evening and leaves before the end: the join and the
+    # leave are the hard edges the attribution pass works backwards from.
+    name: Juliett
+    joinSec: 600
+    leaveSec: 1200
+    startX: 500
+    startZ: -3000
+    legs:
+      - {type: walk, x: 900, z: -3000, speed: 4.3}
+      - {type: build, sec: 120, period: 3}
+      - {type: walk, x: 900, z: -2700, speed: 4.3}

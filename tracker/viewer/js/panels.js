@@ -94,9 +94,9 @@ window.DV = window.DV || {};
           ". Server List Ping caps its sample list, so some players cannot be named."));
       }
       if (snap.overfull) {
-        parts.push(q("info", "○", "The count is short of the names",
-          "The server's count says " + snap.count + " but it named " + snap.roster.length +
-          ". Shown as " + snap.online + ", because naming an account is the server saying it was connected &mdash; a count is what a vanish plugin understates, not a name."));
+        parts.push(q("info", "○", "Server count and unique name sample disagree",
+          "The server reported " + snap.count + " online and listed " + snap.roster.length +
+          " distinct account names. Showing " + snap.online + "; repeated names are counted once. The status response does not explain this disagreement."));
       }
     }
 
@@ -149,31 +149,57 @@ window.DV = window.DV || {};
 
   /* Every transition is derived by diffing two adjacent snapshots, so each one
      carries whether that diff was trustworthy. An uncertain row says why rather
-     than being dropped or presented as fact. */
+     than being dropped or presented as fact.
+
+     Interleaved with them are the model's RESUMES -- the boundaries where the
+     diff was not taken at all because nobody was watching in between. The feed
+     is a record of who came and went, so it has to show where that record
+     simply stops and picks up again; without the marker the reader is left to
+     infer an outage from an hour with no rows, which is the same mistake the
+     rows themselves used to make. */
   function renderTransitions(root, model, t0, t1, cursorMs, onSeek) {
     root.innerHTML = "";
     if (!model) { root.innerHTML = '<div class="empty">No data loaded.</div>'; return 0; }
     /* Up to the CURSOR, not the end of the window: scrubbing should show what
        had happened by that moment, not spoil what happens later in the window. */
     var rows = M.sliceRange(model.transitions, t0, cursorMs);
-    if (!rows.length) {
+    var marks = M.sliceRange(model.resumes || [], t0, cursorMs);
+    if (!rows.length && !marks.length) {
       root.innerHTML = '<div class="empty">No joins or leaves before the cursor.</div>';
       return 0;
     }
+    var all = rows.concat(marks).sort(function (a, b) { return a.ms - b.ms; });
     // Newest first: when following live data the interesting end is the top.
-    rows.slice().reverse().forEach(function (tr) {
+    all.reverse().forEach(function (tr) {
       var item = document.createElement("div");
       item.className = "feed__item";
       if (Math.abs(tr.ms - cursorMs) < Math.max(2000, model.playerPollMs)) item.classList.add("is-cursor");
-      item.innerHTML =
-        '<span class="feed__t ts">' + M.fmtTime(tr.ms) + "</span>" +
-        '<span class="feed__who">' + esc(tr.player) +
-          (tr.uncertain ? ' <span title="' + esc(tr.reason) + '" style="opacity:.75">?</span>' : "") +
-        "</span>" +
-        '<span class="feed__tag feed__tag--' + tr.type + '">' +
-          (tr.type === "join" ? "▲ join" : "▼ leave") + " " + tr.countBefore + "→" + tr.countAfter +
-        "</span>";
-      item.title = M.fmtStamp(tr.ms) + (tr.uncertain ? "\nUncertain: " + tr.reason : "");
+      if (!tr.type) {
+        /* No count-before to show: there is no "before" on this side of the
+           gap. The roster is stated instead, because that -- not an arrow -- is
+           the whole content of the event. */
+        item.innerHTML =
+          '<span class="feed__t ts">' + M.fmtTime(tr.ms) + "</span>" +
+          '<span class="feed__who" style="font-weight:450;opacity:.85">' +
+            (tr.roster.length ? esc(tr.roster.join(", "))
+                              : tr.online ? esc(tr.online + " online, none named")
+                                          : "nobody online") +
+          "</span>" +
+          '<span class="feed__tag feed__tag--resume">◆ first seen ' + tr.online + "</span>";
+        item.title = M.fmtStamp(tr.ms) + "\nRecording resumes here: " + tr.reason +
+          ".\nThis is the roster as first seen on coming back, not people joining. " +
+          "Who came or went while the tracker was down is not recorded.";
+      } else {
+        item.innerHTML =
+          '<span class="feed__t ts">' + M.fmtTime(tr.ms) + "</span>" +
+          '<span class="feed__who">' + esc(tr.player) +
+            (tr.uncertain ? ' <span title="' + esc(tr.reason) + '" style="opacity:.75">?</span>' : "") +
+          "</span>" +
+          '<span class="feed__tag feed__tag--' + tr.type + '">' +
+            (tr.type === "join" ? "▲ join" : "▼ leave") + " " + tr.countBefore + "→" + tr.countAfter +
+          "</span>";
+        item.title = M.fmtStamp(tr.ms) + (tr.uncertain ? "\nUncertain: " + tr.reason : "");
+      }
       item.addEventListener("click", function () { if (onSeek) onSeek(tr.ms); });
       root.appendChild(item);
     });
@@ -269,11 +295,11 @@ window.DV = window.DV || {};
       });
       var notes = [];
       if (edits === 0) {
-        notes.push(q("info", "○", "Every change here looks like a chunk load",
-          "All " + loads + " sit alone on the chunk boundary, which is what Dynmap does when it redraws a chunk someone walked into. Probably nobody built here &mdash; this is a place people pass through."));
+        notes.push(q("info", "○", "Isolated map activity",
+          "All " + loads + " updates sit alone on a chunk boundary. This pattern does not establish movement or rule out a block edit."));
       } else if (loads === 0) {
-        notes.push(q("good", "✓", "Every change here looks like a real edit",
-          "All " + edits + " touched neighbouring tiles at the same time, which chunk loading does not do. Something was actually built or broken here."));
+        notes.push(q("info", "○", "Clustered map activity",
+          "All " + edits + " updates touched neighbouring tiles. Building, terrain generation, lighting and ambient changes can produce this pattern."));
       } else {
         notes.push(q("info", "○", edits + " likely edit" + (edits > 1 ? "s" : "") + ", " + loads + " likely chunk load" + (loads > 1 ? "s" : ""),
           "Mixed: people pass through here and at least some of the changes look like real building."));
@@ -297,6 +323,16 @@ window.DV = window.DV || {};
           "Only one map type is logged, so there is no second projection to cross with. Set <code>MAP_TYPE=</code> (empty) in the tracker's .env to record the isometric maps too."));
       }
       notes.forEach(function (h) { root.appendChild(el(h)); });
+      var changedCells = new Map();
+      info.events.forEach(function (e) {
+        if (e.tileMs > cursorMs) return;
+        (e.blockCells || []).forEach(function (c) { changedCells.set(c.x + ", " + c.z, c); });
+      });
+      if (changedCells.size) {
+        root.appendChild(el('<div class="group__body"><div class="stat__k">Changed surface blocks (X, Z)</div><p>' +
+          esc(Array.from(changedCells.keys()).slice(0, 64).join(" · ")) +
+          '</p><small>Visible image differences between fetched snapshots. Height, block type and player are unconfirmed.</small></div>'));
+      }
     }
 
     if (info.events.length) {
@@ -331,11 +367,14 @@ window.DV = window.DV || {};
        cursor tick, and scanning every tile to return the handful inside a 60s
        window was ~64k predicate calls a second on a day of data -- and it grows
        with the file forever while the answer stays a few elements. */
-    var tiles = M.sliceRange(model.tiles, from, to, "tileMs");
+    var r = model.correlationRange;
+    var source = r && from >= r.from && to <= r.to ? model.correlationTiles : model.tiles;
+    var tiles = M.sliceRange(source, from, to, "tileMs");
     var snap = DV.snapshotAt(model, cursorMs);
 
     root.appendChild(el('<div class="stats">' +
-      stat("Window", M.fmtDur(span), "ending at cursor") +
+      stat("Context", model.globalTileCount === undefined ? "Loaded data" : "Full dataset", "window does not rebuild assignments") +
+      stat("Showing", M.fmtDur(span), "ending at cursor") +
       stat("Tile changes", String(tiles.length), tiles.length ? uniqueCells(tiles) + " distinct tiles" : "") +
       "</div>"));
 
@@ -365,9 +404,9 @@ window.DV = window.DV || {};
         tb.appendChild(el("<tr><td>" + label + (note ? ' <span style="opacity:.6">' + note + "</span>" : "") +
           "</td><td class=num>" + n + "</td></tr>"));
       }
-      row("Exactly 1 &mdash; attributable", byCount[1], "");
+      row("One listed account &mdash; candidate", byCount[1], "render delay can cross logins/logouts");
       row("2 or more &mdash; ambiguous", byCount.many, "");
-      row("0 &mdash; not a player edit", byCount[0], "server tick / chunk load");
+      row("No listed accounts", byCount[0], "may include queued player renders or ambient changes");
       row("Unknown", byCount.unknown, "no player sample yet");
       t.appendChild(tb);
       root.appendChild(t);
@@ -377,7 +416,7 @@ window.DV = window.DV || {};
         var t2 = document.createElement("table");
         t2.className = "tbl";
         t2.style.marginTop = "8px";
-        t2.innerHTML = "<thead><tr><th>Sole player online</th><th class=num>Tiles</th></tr></thead>";
+        t2.innerHTML = "<thead><tr><th>Single listed account</th><th class=num>Tiles</th></tr></thead>";
         var tb2 = document.createElement("tbody");
         pl.forEach(function (p) {
           tb2.appendChild(el("<tr><td>" + esc(p[0]) + "</td><td class=num>" + p[1] + "</td></tr>"));
@@ -489,7 +528,7 @@ window.DV = window.DV || {};
   /* Inferred paths, with the honesty up front: the score line says how often the
      number of live tracks matched the number of people actually online, which is
      the only external check available. */
-  function renderTracks(root, tracks, score, model, onPick) {
+  function renderTracks(root, tracks, score, model, onPick, overrides) {
     root.innerHTML = "";
     if (!tracks) { root.innerHTML = '<div class="empty">Enable "Inferred player tracks" to build these.</div>'; return; }
     if (!tracks.length) { root.innerHTML = '<div class="empty">No tracks in this window.</div>'; return; }
@@ -500,6 +539,41 @@ window.DV = window.DV || {};
       stat("Match roster", score ? Math.round(score.exact * 100) + "%" : "&mdash;",
            score ? "off by " + score.meanAbsErr.toFixed(2) + " on average" : "") +
       "</div>"));
+
+    /* How much of what is on screen is the reviewer's own answer. The roster
+       match above is a score for the MODEL, and it is measured on tracks the
+       reviewer may have named themselves -- so say how many, or the number
+       quietly starts grading agreement with oneself. */
+    var byHand = tracks.filter(function (t) { return t.pinnedBy || t.biasId; }).length;
+    var orphans = (overrides || []).filter(function (o) { return o.orphan; });
+    if (byHand) {
+      root.appendChild(el(q("info", "✎", byHand + " of these carry your own answer",
+        "Set and likely marks are yours, not the signal's. They are drawn dashed on the map and " +
+        "flagged in the list, and the roster match above counts them like any other track &mdash; " +
+        "so it is a score for the model on " + (tracks.length - byHand) + " of these " + tracks.length + ".")));
+    }
+    var crossings = (overrides || []).filter(function (o) {
+      return (o.kind === "link" || o.kind === "unlink") && !o.orphan;
+    });
+    if (crossings.length) {
+      var denied = crossings.filter(function (o) { return o.kind === "unlink"; }).length;
+      root.appendChild(el(q("info", "✎", crossings.length + " crossing" + (crossings.length > 1 ? "s" : "") + " you have ruled on",
+        (crossings.length - denied) + " confirmed or re-attached, " + denied + " ruled out. " +
+        "A crossing you re-attached also drops the pairing it displaced &mdash; one player leaves once and arrives once, " +
+        "so the model's version of that jump is not drawn alongside yours.")));
+    }
+    if (orphans.length) {
+      root.appendChild(el(q("warning", "⚠", orphans.length + " of your answers no longer match a track",
+        "They were anchored to a moment and a place, and the linker no longer draws a path through it &mdash; " +
+        "new data can re-cluster a neighbourhood, and changing the skew or render delay moves every point. " +
+        "They are kept, not deleted: " +
+        orphans.slice(0, 3).map(function (o) {
+          return esc((o.player || (o.kind === "move" ? "moved point"
+                                 : o.kind === "unlink" ? "ruled-out crossing" : "crossing")) +
+                     " at " + M.fmtDate(o.ms)) +
+                 (o.sameTrack ? " (both ends are now one path)" : "");
+        }).join(", ") + (orphans.length > 3 ? ", and more" : "") + ".")));
+    }
 
     /* A machine left running looks exactly like somebody standing still, so
        both are drawn as a person here. There used to be a pass that guessed
@@ -529,7 +603,13 @@ window.DV = window.DV || {};
         "<td>" + M.fmtDur(tr.durationMs) + "</td>" +
         "<td class=num>" + tr.blocksTravelled.toLocaleString() + "</td>" +
         "<td class=num>" + tr.speedBlocksPerSec.toFixed(1) + "</td>" +
-        "<td>" + (tr.player ? esc(tr.player)
+        "<td>" + (tr.player ? esc(tr.player) +
+                    // Marked in the list too, not only in the detail panel: a
+                    // column of names where some were typed by hand and some
+                    // were inferred is not a list of the same kind of thing.
+                    (tr.pinnedBy ? ' <span class="manual-badge" title="Saved manual assignment">Manual</span>'
+                     : tr.biasId ? ' <span title="you marked this likely" style="opacity:.6">~</span>'
+                     : !tr.confident ? ' <span style="opacity:.7">(likely)</span>' : "")
                  : '<span style="opacity:.65">' + (tr.candidates.length ? esc(tr.candidates.slice(0, 2).join(" / ")) : "unknown") + "</span>") + "</td>";
       row.title = tr.attribution || "Not pinned to anyone: more than one player fits, and nothing rules the others out.";
       row.addEventListener("click", function () { if (onPick) onPick(tr); });
@@ -539,19 +619,307 @@ window.DV = window.DV || {};
     root.appendChild(t);
   }
 
+  /* --------------------------------------------------------- a crossing ----
+     One jump, from both ends. The complaint this answers is that a crossing was
+     the one thing on the map you could see and not interrogate: the two ends
+     are routinely thousands of blocks apart, only the arrival was marked, and
+     the panel that explained it could only be reached from a track you had
+     already found. So: where it left and where it arrived, each with its time,
+     its position, its nearest public portal and a button that takes you there;
+     what the model made of it; and the two ways to disagree. */
+  function renderEventDetail(root, ev, model, ui) {
+    root.innerHTML = "";
+    if (!ev) {
+      root.innerHTML = '<div class="empty">Click a dashed hop on the map to inspect a crossing.</div>';
+      return;
+    }
+    ui = ui || {};
+    var mech = ev.byHand ? ev.kind : ev.kind;
+    root.appendChild(el(
+      '<div class="stats">' +
+      '<div class="stat stat--wide"><div class="stat__k">Crossing' +
+        (ev.player ? " &middot; " + esc(ev.player) : "") +
+        (ev.byHand ? ' <span title="you said this" style="opacity:.6">✎</span>' : "") +
+      '</div><div class="stat__v" style="font-size:15px">' + esc(mech) + "</div>" +
+        (ev.explains ? '<div class="stat__k" style="margin-top:3px">' + esc(ev.explains) + "</div>" : "") +
+        (ev.byHand && ev.wasKind && ev.wasKind !== ev.kind
+          ? '<div class="stat__k" style="margin-top:3px;opacity:.7">the signal called it ' + esc(ev.wasKind) +
+            (ev.wasExplains ? " &mdash; " + esc(ev.wasExplains) : "") + "</div>" : "") +
+      "</div>" +
+      stat("Apart", ev.blocks.toLocaleString() + " blocks", M.fmtDur(ev.gapSec * 1000) + " gap") +
+      stat("Implied pace", ev.bps.toFixed(1) + " b/s",
+           isFinite(ev.netherBps) ? ev.netherBps.toFixed(1) + " b/s if through the nether" : "") +
+      "</div>"));
+
+    /* The two ends as a table, because they are the same four facts twice and
+       the reader is comparing them. */
+    var t = document.createElement("table");
+    t.className = "tbl";
+    t.innerHTML = "<thead><tr><th></th><th>When</th><th>Where</th><th>Nearest portal</th><th></th></tr></thead>";
+    var tb = document.createElement("tbody");
+    [["Left", "from", ev.ms, ev.fromTx, ev.fromTz, ev.portalFrom, ev.fromMoved],
+     ["Arrived", "to", ev.endMs, ev.toTx, ev.toTz, ev.portalTo, ev.toMoved]].forEach(function (row) {
+      var tr = document.createElement("tr");
+      tr.innerHTML = "<td>" + row[0] + "</td>" +
+        '<td class="ts">' + M.fmtTime(row[2]) + "</td>" +
+        "<td>" + Math.round(row[3]) + ", " + Math.round(row[4]) +
+          (row[6] ? ' <span title="you moved this end ' + row[6] + ' blocks" style="opacity:.6">✎</span>' : "") + "</td>" +
+        "<td>" + (row[5] ? esc(row[5].name) + ' <span style="opacity:.6">' +
+                  Math.round(row[5].distBlocks) + "b</span>" : '<span style="opacity:.5">&mdash;</span>') + "</td>" +
+        "<td></td>";
+      var cell = tr.lastChild;
+      var go = el('<button class="btn btn--sm" title="Put the cursor and the map on this end">Go</button>');
+      go.addEventListener("click", function () { if (ui.onGo) ui.onGo(row[2], row[3], row[4]); });
+      cell.appendChild(go);
+      /* WHERE THE END REALLY IS. The position is a centroid of whatever was
+         loading, and at a portal mouth that is routinely a hundred blocks off
+         -- which is exactly the error that decides whether a public portal gets
+         named. Correcting it here rather than hunting the point down in the
+         track panel is the difference between the check being possible and
+         being theoretical. */
+      if (ui.onMoveEnd) {
+        var mv = el('<button class="btn btn--sm" title="Click the map to say where this end really was">Move</button>');
+        mv.addEventListener("click", function () { ui.onMoveEnd(ev, row[1]); });
+        cell.appendChild(mv);
+      }
+      /* WHAT IT IS CONNECTED TO. The pairing takes the next path that could be
+         the same player, and the next one is not always the right one -- the
+         real continuation can be further down the list, or the model may have
+         joined two people passing. Re-attaching an end says which path it
+         really was, and the pairing it displaces is dropped rather than drawn
+         alongside. */
+      if (ui.onReattach) {
+        var re = el('<button class="btn btn--sm" title="Click another path on the map to attach this end to it">Re-attach</button>');
+        re.addEventListener("click", function () { ui.onReattach(ev, row[1]); });
+        cell.appendChild(re);
+      }
+      tb.appendChild(tr);
+    });
+    t.appendChild(tb);
+    root.appendChild(t);
+
+    var nav = el('<div class="ovr__row" style="margin-top:8px"></div>');
+    if (ui.onFit) {
+      var fit = el('<button class="btn btn--sm" title="Zoom out until both ends are on screen">Show both ends</button>');
+      fit.addEventListener("click", function () { ui.onFit(ev); });
+      nav.appendChild(fit);
+    }
+    if (ui.onOpenTrack) {
+      var a = el('<button class="btn btn--sm">Path before</button>');
+      a.addEventListener("click", function () { ui.onOpenTrack(ev.fromTrack); });
+      var b = el('<button class="btn btn--sm">Path after</button>');
+      b.addEventListener("click", function () { ui.onOpenTrack(ev.toTrack); });
+      nav.appendChild(a); nav.appendChild(b);
+    }
+    root.appendChild(nav);
+
+    if (ui.onLink || ui.onUnlink) root.appendChild(crossingBlock(ev, ui));
+
+    root.appendChild(el('<p class="hint">Both ends are position ESTIMATES, each good to about ' +
+      (ev.posErrorBlocks || "?") + ' blocks, so a portal is only named when the player really was at it ' +
+      '(within 16 blocks, with an estimate tight enough for 16 blocks to mean something). ' +
+      'The 8:1 reading is arithmetic, not evidence: it says the distance would work out through the nether, ' +
+      'never that they went that way.</p>'));
+  }
+
+  /* Correcting a crossing. Two claims again, and the same split as a track:
+     "this is what it was" and "this never happened". */
+  function crossingBlock(ev, ui) {
+    var box = el('<div class="ovr"></div>');
+    box.appendChild(el('<div class="stat__k" style="padding:0 0 4px">' +
+      (ev.byHand ? "You said: " + esc(ev.kind) : "How did they get there?") + "</div>"));
+
+    var sel = document.createElement("select");
+    sel.className = "ovr__who";
+    [["unknown", "a crossing, means unknown"], ["portal", "portal pair"], ["nether", "through the nether"],
+     ["pearl", "ender pearl"], ["elytra", "elytra"], ["boat", "ice boat"], ["command", "command / teleport"]]
+      .forEach(function (m) {
+        var o = document.createElement("option");
+        o.value = m[0]; o.textContent = m[1];
+        sel.appendChild(o);
+      });
+    sel.value = ev.byHand ? ev.kind : (ev.kind === "dimension" ? "nether" : ev.kind === "portal" ? "portal" : "unknown");
+    box.appendChild(sel);
+
+    var row = el('<div class="ovr__row"></div>');
+    var note = el('<div class="ovr__status"></div>');
+    function status(msg, bad) {
+      note.textContent = msg || "";
+      note.style.color = bad ? "var(--status-serious)" : "var(--text-3)";
+    }
+    if (ui.onLink) {
+      var save = el('<button class="btn btn--sm" title="Record what this crossing actually was. Keeps the model\'s own reading next to it.">Confirm</button>');
+      save.addEventListener("click", function () {
+        save.disabled = true;
+        ui.onLink(ev, sel.value, function (err) { save.disabled = false; status(err || "saved", !!err); });
+      });
+      row.appendChild(save);
+    }
+    if (ui.onUnlink) {
+      var no = el('<button class="btn btn--sm" title="These two paths are not one journey. The crossing stops being drawn.">Not a crossing</button>');
+      no.addEventListener("click", function () {
+        no.disabled = true;
+        ui.onUnlink(ev, function (err) { no.disabled = false; status(err || "saved", !!err); });
+      });
+      row.appendChild(no);
+    }
+    if (ev.overrideId && ui.onClear) {
+      var c = el('<button class="btn btn--sm">Clear</button>');
+      c.addEventListener("click", function () {
+        c.disabled = true;
+        ui.onClear(ev.overrideId, function (err) { c.disabled = false; status(err || "cleared", !!err); });
+      });
+      row.appendChild(c);
+    }
+    box.appendChild(row);
+    box.appendChild(note);
+    if (ui.backend === "local") status("saved in this browser only — no server store", false);
+    return box;
+  }
+
   /* One track in full: who, when, how it moved, and every event that starts or
      ends on it. This is the answer to "what actually happened here". */
-  function renderTrackDetail(root, tr, events, model, hue, onSeek) {
+  /* ---------------------------------------------- the reviewer's answer ----
+     Two controls, because there are two different claims. "Set" is an
+     assertion: it goes through the same assign() the model's own certainties go
+     through, so it propagates by elimination to every overlapping track.
+     "Likely" is a preference that only decides between names the evidence still
+     allows, and says so when the evidence refuses it.
+
+     THE MODEL'S OWN READING STAYS ON SCREEN. Once a track is pinned, its
+     player/attribution fields carry the reviewer's answer -- so the candidate
+     list, the conflict and the refusal are printed underneath rather than
+     replaced. A viewer whose whole point is separating evidence from guesswork
+     cannot have one silently overwrite the other. */
+  function overrideBlock(tr, model, ui) {
+    var box = el('<div class="ovr"></div>');
+    var pinned = ui.pin || null, biased = ui.bias || null;
+
+    var head = pinned ? "Manual assignment: " + esc(pinned.player)
+             : biased ? "You marked this likely " + esc(biased.player)
+             : "Whose is it?";
+    box.appendChild(el('<div class="stat__k" style="padding:0 0 4px">' + head + "</div>"));
+
+    var sel = document.createElement("select");
+    sel.className = "ovr__who";
+    sel.appendChild(el('<option value="">choose a player&hellip;</option>'));
+    var seen = {};
+    function group(label, names) {
+      var fresh = names.filter(function (n) { return n && !seen[n] && (seen[n] = 1); });
+      if (!fresh.length) return;
+      var g = document.createElement("optgroup");
+      g.label = label;
+      fresh.forEach(function (n) {
+        var o = document.createElement("option");
+        o.value = n; o.textContent = n;
+        g.appendChild(o);
+      });
+      sel.appendChild(g);
+    }
+    /* Candidates first, everybody else after -- but everybody else IS offered.
+       This server hides players from Dynmap (dyncount reads 0 with three people
+       on), so "not in the roster" is not the same as "not there", and a reviewer
+       who knows who was on must be able to say so. The refusal machinery will
+       still tell them the evidence disagrees. */
+    group("Online for all of it", tr.viable || []);
+    group("Seen during it", tr.candidates || []);
+    group("Everyone in the log", allNames(model));
+    var current = (pinned && pinned.player) || (biased && biased.player) || tr.player || "";
+    if (current) sel.value = current;
+    box.appendChild(sel);
+    var reason = document.createElement("input");
+    reason.type = "text"; reason.maxLength = 200; reason.placeholder = "Reason or historical context (optional)";
+    reason.setAttribute("aria-label", "Manual assignment note");
+    reason.value = (pinned && pinned.note) || (biased && biased.note) || "";
+    box.appendChild(reason);
+    if (pinned) box.appendChild(el('<p class="hint">Saved for this track at ' + esc(M.fmtStamp(pinned.ms)) +
+      (pinned.created ? ' · recorded ' + esc(pinned.created) : '') + '. Separate from calibration.</p>'));
+
+    var row = el('<div class="ovr__row"></div>');
+    function button(label, title, fn) {
+      var b = el('<button class="btn btn--sm" title="' + esc(title) + '">' + esc(label) + "</button>");
+      b.addEventListener("click", function () {
+        var name = sel.value;
+        if (!name) { status("pick a player first", true); return; }
+        b.disabled = true;
+        fn(name, function (err) { b.disabled = false; status(err || "saved", !!err); },reason.value);
+      });
+      return b;
+    }
+    if (ui.onSet) row.appendChild(button("Assign manually", "Save this track's player with a time and position anchor. This is a manual correction, separate from calibration.", ui.onSet));
+    if (ui.onLikely) row.appendChild(button("Likely", "A hunch. Only used where the evidence has run out, and refused if the roster or the geometry disagrees.", ui.onLikely));
+    if ((pinned || biased) && ui.onClear) {
+      var c = el('<button class="btn btn--sm" title="Remove your answer and let the model speak for itself">Clear</button>');
+      c.addEventListener("click", function () {
+        c.disabled = true;
+        ui.onClear((pinned || biased).id, function (err) { c.disabled = false; status(err || "cleared", !!err); });
+      });
+      row.appendChild(c);
+    }
+    if (ui.onMove && ui.movePoint) {
+      var mv = el('<button class="btn btn--sm" title="Click the map to say where they really were at ' +
+                  esc(M.fmtTime(ui.movePoint.ms)) + '">Move ' + esc(M.fmtTime(ui.movePoint.ms)) + "</button>");
+      mv.addEventListener("click", function () { ui.onMove(ui.movePoint); status("click the map", false); });
+      row.appendChild(mv);
+    }
+    box.appendChild(row);
+
+    var note = document.createElement("div");
+    note.className = "ovr__status";
+    box.appendChild(note);
+    function status(msg, bad) {
+      note.textContent = msg || "";
+      note.style.color = bad ? "var(--status-serious)" : "var(--text-3)";
+    }
+    if (ui.error) status(ui.error, true);
+    else if (ui.backend === "local") status("saved in this browser only — no server store", false);
+
+    // What the evidence says, kept visible next to what you said about it.
+    var says = [];
+    if (tr.conflict) says.push('<span style="color:var(--status-serious)">▲ ' + esc(tr.conflict) + "</span>");
+    if (tr.biasRefused) says.push('<span style="color:var(--status-serious)">▲ not applied: ' + esc(tr.biasRefused) + "</span>");
+    if (pinned || biased) {
+      says.push("The signal alone left " +
+        (tr.viable && tr.viable.length ? esc(tr.viable.join(", ")) : "nobody") + " viable" +
+        (tr.candidates && tr.candidates.length > (tr.viable || []).length
+          ? " of " + esc(tr.candidates.join(", ")) : "") + ".");
+    }
+    if (ui.moves && ui.moves.length) {
+      says.push(ui.moves.length + " position" + (ui.moves.length > 1 ? "s" : "") + " moved by hand" +
+        (ui.moves[0].movedBlocks ? " (" + ui.moves.map(function (m2) { return m2.movedBlocks + "b"; }).join(", ") + ")" : "") + ".");
+    }
+    if (says.length) box.appendChild(el('<p class="hint" style="margin:4px 0 0">' + says.join("<br>") + "</p>"));
+    return box;
+  }
+
+  /* Every name the log ever carried, cached on the model -- the dropdown is
+     rebuilt on every track click and this is a full pass over the snapshots. */
+  function allNames(model) {
+    if (!model) return [];
+    if (model._allNames) return model._allNames;
+    var seen = {}, out = [];
+    (model.snapshots || []).forEach(function (s) {
+      for (var i = 0; i < s.roster.length; i++) {
+        if (!seen[s.roster[i]]) { seen[s.roster[i]] = 1; out.push(s.roster[i]); }
+      }
+    });
+    out.sort();
+    model._allNames = out;
+    return out;
+  }
+
+  function renderTrackDetail(root, tr, events, model, hue, onSeek, ui) {
     root.innerHTML = "";
     if (!tr) {
       root.innerHTML = '<div class="empty">Click a track on the map to inspect it.</div>';
       return;
     }
+    ui = ui || {};
     var mine = (events || []).filter(function (e) {
       return e.fromTrack === tr.id || e.toTrack === tr.id;
     });
     var who = tr.player
-      ? esc(tr.player) + (tr.confident ? "" : " <span style='opacity:.7'>(likely)</span>")
+      ? esc(tr.player) + (tr.pinnedBy ? " <span class='manual-badge'>Manual</span>" : tr.confident ? "" : " <span style='opacity:.7'>(likely)</span>")
       : "<span style='opacity:.7'>unattributed</span>";
 
     root.appendChild(el(
@@ -568,6 +936,8 @@ window.DV = window.DV || {};
       stat("Travelled", tr.blocksTravelled + " blocks", tr.speedBlocksPerSec.toFixed(1) + " b/s avg") +
       stat("Chunks seen", String(tr.chunks || 0), "position +/- " + (tr.loadRadiusBlocks || 0) + " blocks") +
       "</div>"));
+
+    if (ui.onSet || ui.onLikely) root.appendChild(overrideBlock(tr, model, ui));
 
     // time spent per movement mode
     var modes = Object.keys(tr.modeTime || {}).sort(function (a, b) { return tr.modeTime[b] - tr.modeTime[a]; });
@@ -591,15 +961,25 @@ window.DV = window.DV || {};
     } else {
       var feed = el('<div class="feed"></div>');
       mine.forEach(function (e) {
-        var dir = e.fromTrack === tr.id ? "left here" : "arrived here";
+        /* Where the OTHER end is, not just that there is one. This row used to
+           say "left here" and stop, which is half of a crossing -- the half you
+           are already looking at. */
+        var away = e.fromTrack === tr.id
+          ? "left for " + Math.round(e.toTx) + ", " + Math.round(e.toTz)
+          : "arrived from " + Math.round(e.fromTx) + ", " + Math.round(e.fromTz);
         var item = document.createElement("div");
         item.className = "feed__item";
         item.innerHTML = '<span class="feed__t ts">' + M.fmtTime(e.ms) + "</span>" +
-          '<span class="feed__who" style="font-weight:400">' + dir + " &middot; " + e.blocks + "b" +
+          '<span class="feed__who" style="font-weight:400">' + esc(away) + " &middot; " + e.blocks + "b" +
             (e.explains ? '<br><span style="opacity:.75;font-size:11px">' + esc(e.explains) + "</span>" : "") +
           "</span>" +
-          '<span class="feed__tag">' + esc(e.kind) + "</span>";
-        item.addEventListener("click", function () { if (onSeek) onSeek(e.ms); });
+          '<span class="feed__tag">' + esc(e.kind) + (e.byHand ? " ✎" : "") + "</span>";
+        item.title = "Open this crossing";
+        item.style.cursor = "pointer";
+        item.addEventListener("click", function () {
+          if (ui.onOpenEvent) ui.onOpenEvent(e);
+          else if (onSeek) onSeek(e.ms);
+        });
         feed.appendChild(item);
       });
       root.appendChild(feed);
@@ -612,6 +992,7 @@ window.DV = window.DV || {};
 
   DV.panels = {
     renderTrackDetail: renderTrackDetail,
+    renderEventDetail: renderEventDetail,
     renderTracks: renderTracks,
     renderNow: renderNow,
     renderTransitions: renderTransitions,

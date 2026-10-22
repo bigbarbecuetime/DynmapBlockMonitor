@@ -31,16 +31,21 @@ directory is mounted read-only — the viewer never writes.
 
 - **Heat** colours each tile by how much it changed, **Tiles** draws the actual
   tile art, **Both** overlays them.
-- Heat can measure the change count in the window, a decaying recency, or just
-  how recently each tile last changed.
+- **Density** counts changes. **Recent activity** adds changes with age-based
+  decay: every change loses half its weight after the selected half-life, and
+  repeated changes add up. Both scales normalize to the hottest loaded tile.
 - Tile art prefers a **saved snapshot** from the run (`data/chunks/`, written when
   the tracker runs with `SAVE_IMAGES=true`) so a replay shows the map as it looked
   *then*. With no snapshot it falls back to the server's **current** tile and says
   so, rather than quietly mixing the two.
 
-**Timeline** — tile changes and player count as two stacked bands sharing one
-time axis, over an overview strip of the whole file. Tracker-off periods are
-hatched (absent data, not a quiet server) and poll outages are marked.
+**Timeline** — tile changes, player count, and the window-selection bar share
+one time axis. Drag the green handles at either end of the bar to resize the
+analysis window. Left click places the cursor independently of that window; middle-mouse
+drag pans left/right, and the wheel zooms all three bands around the pointer.
+Touch pinch zooms; touch taps place the cursor. Double click resets the view.
+Tracker-off periods are hatched (absent data, not a quiet server) and poll
+outages are marked. Zooming and panning preserve the selected time window.
 
 **Panels** — the roster and count at the cursor, a join/leave feed, every polled
 sample as a table, the tile/player correlation, the busiest tiles, and a data
@@ -80,6 +85,33 @@ requests so each poll transfers the newly appended bytes rather than re-reading 
 file that is already ~1 MB after a day. A row caught half-written is held back
 until its newline arrives; a truncated or rotated file forces a clean re-read.
 
+Startup reads recent data first. With the bundled server, complete public logs
+load automatically through compressed snapshot streams into a background worker.
+The worker builds correlations and identities using the full dataset, then sends
+the UI the selected display slice and compact timestamps for the full timeline.
+Large windows use exact heat summaries instead of copying every update into the
+UI. The map identifies history that is still loading; missing history is not
+reported as zero changes.
+
+The heatmap covers the selected start/end window, capped by the cursor. Moving
+the cursor later than the window does not add changes beyond the window's end.
+It can show the latest data while the heatmap remains on a historical period.
+Changing the window does not re-solve identities from only that period.
+
+On HTTP, model construction and track association run in a Web Worker. The map
+keeps its last complete result while the next result is computed; obsolete
+results are discarded. Optional map services do not delay Live readiness.
+Image requests run asynchronously with six slots, an eight-second timeout, and
+cancellation when the requested tiles leave the viewport. Direct `file://`
+imports retain the synchronous computation fallback.
+
+**Assign manually** saves the player with a historical time/position anchor and
+an optional reason. Saved assignments show **Manual** in the map label, track
+list and detail panel, and retain their recorded timestamp. They remain in the
+separate overrides store rather than calibration. Render notifications may
+arrive after logout or late after login; a lone listed account is a candidate,
+not proof of who caused that render.
+
 Live is a **clock, not a bookmark**. The tracker writes nothing when a poll finds
 nothing changed, so the newest row can be an hour behind the present — this server
 went 90 minutes with a player online and not one tile rendered. The cursor
@@ -91,7 +123,7 @@ does not read as "tracker not running" (a run with a `stopped` marker is never
 extended; if the tracker died in the silence, its next start writes `closed
 without warning` and retro-closes the run at its last real row).
 
-Dragging the cursor to the leading edge — or past it, which clamps — means
+Clicking at the leading edge — or past it, which clamps — means
 *follow*; anywhere else parks it, so inspecting an outage from an hour ago is
 never yanked forward by an append. <kbd>End</kbd> re-pins to the edge.
 
@@ -154,7 +186,8 @@ when the value changes, so a value holds until the next row. Joins and leaves ar
 derived by diffing adjacent snapshots, and anything that makes that diff a lie is
 marked uncertain rather than presented as fact:
 
-- **Tracker off** between samples (from the start/stop/unclean-shutdown markers).
+- **Tracker restarted** between samples (from the start/stop/unclean-shutdown
+  markers), briefly enough that the timing still stands.
 - **Ping errored** between samples — player state is a point sample, so an
   errored ping can hide a whole join/leave.
 - **Sample capped** — Server List Ping returns only a *sample* of names, so a
@@ -176,6 +209,20 @@ the count column called those moments empty, handed the tiles rendered in them t
 nobody, and produced feed rows like `leave 0→0` — a departure from a server that
 claimed to be empty. That accounted for 61 of the 62 uncertain transitions; 19
 remain, all from a tracker restart, a failed ping, or a withheld name.
+
+**A diff across a stretch nobody watched is not a join or a leave.** Uncertainty
+has a limit: if the tracker was down (or the ping was failing) for longer than a
+few poll cycles between two samples, the two rosters are unrelated observations
+and their difference is not an event. Diffing them anyway produced twelve people
+"joining" and "leaving" at 2:39:01 PM — the instant the tracker came back — none
+of which happened then. So that boundary produces no transitions at all. It
+produces a **resume**: one `◆ first seen N` row in the feed carrying the roster
+as first sighted on the way back, and the plain statement that what happened out
+there is not recorded. The consequence is deliberate: somebody who left during
+the outage has no leave anywhere in the file, because nothing observed them
+leaving. Online spans stop at the last sample before the gap for the same
+reason — a span is what decides whether a name can own a track, and carrying one
+through an outage hands out tracks on both sides of it.
 
 The **?** on a join or leave is about the *server's answer*, never about our
 polling. We ask every 10 s and the poll either works or is logged as an error;
@@ -220,6 +267,83 @@ still well inside the model's own ~100-block error. **Y is never filled in**: an
 overhead tile is a top-down projection, a change at y=8 and one at y=200 land on
 the same pixel, and writing a plausible 64 would put a fabricated number into
 the one file everything downstream trusts.
+
+**Your own answers.** There is a floor to what renders can settle: three people
+online, one disc of loaded chunks, nothing to separate them. The model is right
+to say *unattributed* there, and someone who knows whose base that is can still
+be right to say "that is Steve". Click a track and the panel offers three ways
+to say so.
+
+- **Set** is an assertion. It goes in through the same `assign()` the model's own
+  certainties go through, so it **propagates**: the name is stripped from every
+  track running alongside, which can settle a neighbour by elimination and then
+  its neighbour. This is the reason a manual answer is worth more than a label.
+- **Likely** is a preference, and only ever breaks a tie. It sits above the edge
+  heuristics — a person who watched the server beats "the track happens to stop
+  near a logout" — and strictly below hard elimination. If the roster says they
+  were not online, or the geometry says they could not have got there, it is
+  **refused with the reason printed**.
+- **Move** corrects one position. Press it and the next map click says where they
+  really were, reusing the armed pick the calibration entry already uses. The
+  measured centroid is kept and drawn as a hollow ring with a hairline to the
+  correction — the estimate is a fact about the data and must not be deleted by
+  a claim about the world.
+
+A **set** is never refused, only argued with: the reviewer may know about a
+stasis pearl, a name change, or a player the server hid from Dynmap. Where the
+geometry or the roster disagrees, the pin stands and the disagreement is printed
+under it. Overridden tracks draw **dashed** and are flagged `✎`/`~` in the list,
+and the tracks panel says how many of the tracks on screen carry your answer
+rather than the signal's — the roster-match score counts them like any other
+track, so it stops being a score for the model to that extent.
+
+Nothing is keyed on the track number. `#1389` is a counter in the linker: the
+log grows every poll, merges fold one track into another and its number
+disappears, and a parameter change renumbers everything. An override stores **a
+moment and a place** — slice midpoints sit on an absolute `floor(ms/60s)+30s`
+grid and positions are world blocks — and re-finds its track on every build,
+matching on time first and using distance only to break a tie (the settled path
+holds a run of points at one averaged position, so distance alone bound a move
+to the wrong minute). If the data changes enough that nothing matches, the
+record is **kept and reported as orphaned**, never silently dropped.
+
+**Crossings can be corrected too, and that is four separate claims.** A jump
+between two paths used to be the one thing you could see and not interrogate:
+only the arrival was marked, the two ends are routinely thousands of blocks
+apart, and the only way to read one was through a track you had already found.
+Now the dashed hop is clickable and opens its own panel, which states both ends
+— when, where, and the nearest public portal to each — with a **Go** button per
+end and **Show both ends** to zoom out until the whole jump fits.
+
+- **Confirm** records what it actually was: portal pair, nether, pearl, elytra,
+  ice boat, command, or just "a crossing, means unknown". The model's own
+  reading is kept beside yours, so `you say pearl` sits next to `the signal
+  called it dimension`.
+- **Not a crossing** denies it. The pairing takes the next path that could be
+  the same player, and sometimes that is two people passing.
+- **Re-attach** fixes *what it connects to*. Click the path an end really
+  belongs to; the other end stays put. The displaced pairing is **dropped, not
+  drawn alongside** — one player leaves once and arrives once, so a manual link
+  out of a path contradicts the model's link out of that path, at either end.
+- **Move** fixes *where an end really is*. The position is the centroid of
+  whatever was loading, which at a portal mouth is routinely a hundred blocks
+  out — and that error is exactly what decides whether a public portal gets
+  named at all (16 blocks, with an estimate tight enough for 16 blocks to
+  mean something). The measured position stays drawn as a hollow ring.
+
+An `unlink` and a `link` both pin **two** anchors, and a crossing is only
+applied when **both** ends bind. Half of one is not a weaker claim, it is a
+different one — a departure with nowhere to arrive — so it is reported as
+orphaned instead of being attached to whichever path the loose end drifted onto.
+
+They live in `overrides/overrides.csv` behind `GET`/`POST`/`DELETE
+/api/overrides`, in their own writable mount — *not* with calibration.
+Calibration is ground truth from outside the system and is what the pipeline is
+scored against; an override is a conclusion drawn from the pipeline's own
+output. Fold the two together and the scorer eventually grades the model against
+what the model suggested. `tools/calibrate.js` and `tools/tracks.js` build with
+overrides off for the same reason. Without the API (opened over `file://`, or a
+plain static server) the page falls back to `localStorage` and says so.
 
 **Layers.** Historical political maps come from craftix (339 snapshots,
 2018-09-08 to 2026-07-20), which publish at one pixel per block with
@@ -475,10 +599,11 @@ neighbouring cells from different projections.
 | `js/tiles.js` | map stage: pan/zoom, tile images, heatmap |
 | `js/timeline.js` | timeline bands + the playback clock |
 | `js/panels.js` | read-out panels |
+| `js/overrides.js` | the reviewer's own answers: store, API, localStorage fallback |
 | `js/app.js` | wiring, loading, live mode, keyboard |
 | `serve.py` | static server with Range support and `/api/images` |
 
-`serve.py` adds three things over any static server, all of which degrade
+`serve.py` adds four things over any static server, all of which degrade
 gracefully if absent:
 
 - **Range requests**, so live mode tails only the appended bytes.
@@ -490,5 +615,32 @@ gracefully if absent:
   cross-origin itself (tile *images* are fine — `<img>` needs no CORS). The host
   comes from `DYNMAP_URL` (env, or the tracker's `.env`), never from the request,
   and the world name is pattern-checked, so this cannot be used as an open relay.
+- **`/api/overrides`** — `GET` lists, `POST` upserts by id, `DELETE?id=…`
+  removes. Field shapes only: whether the player was online and whether they
+  could have got there are checked in the page, where the roster-staleness rule
+  and the reachability check actually live. Two copies of one rule in two
+  languages is how they drift, and drift is what put a fifteen-day-old roster on
+  this afternoon's tiles in the first place.
 
-`window.DV.app` is exposed in the console for poking at the model.
+`window.DV.app` is exposed in the console for poking at the model —
+`DV.app.showTrack(t)` opens a track's panel without hunting for its line on the
+map.
+
+### Likely player regions
+
+Open **Likely player regions** in Controls and select **Draw region**, then drag an area on the map. Add two or more comma-separated player names, check the local start/end times (initially the selected window through the cursor), and save. The dashed area is labelled **likely · manual** and follows the same window/cursor visibility as historical tracks. Saved entries can be shown, edited, redrawn or removed. **Use current window** refreshes the interval. Escape cancels drawing; ordinary map panning and zooming remain available. On narrow screens drawing returns to Map and completing it returns to Controls.
+
+These are group observations: both people may be somewhere in the area, but neither is pinned to a particular path. They are stored with notes and provenance in the existing overrides store, separate from calibration and inference. Existing manual track assignments are preserved. Static-file mode keeps them in this browser; the deployed viewer stores them on the server.
+
+### Crossing assignment checks
+
+Automatic crossings require a consistent player identity and continuous observed
+session. An unnamed endpoint needs a complete solo roster across the gap.
+Departures and arrivals are used once; saved manual links reserve their endpoints.
+Ordinary walking and jumps explained by the endpoints' position uncertainty do
+not become dimension-change events. This reduces false crossings; it does not
+prove a portal was used. Public portal names still require both endpoints to pass
+the existing proximity and position-error checks.
+
+The current accuracy target is >=90% precision and coverage at **less than 32
+blocks**, with correct player and portal assignments. It has not been achieved.

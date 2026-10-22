@@ -272,8 +272,14 @@ window.DV = window.DV || {};
       if (t.map === model.mapType) {
         // The map the model is built on: use the exact tile geometry.
         var w = M.tileWorld(t.tx, t.tz, bpt);
+        var bx = (w.x0 + w.x1) / 2, bz = (w.z0 + w.z1) / 2;
+        if (t.blockCells && t.blockCells.length) {
+          bx = 0; bz = 0;
+          t.blockCells.forEach(function (c) { bx += c.x + 0.5; bz += c.z + 0.5; });
+          bx /= t.blockCells.length; bz /= t.blockCells.length;
+        }
         out.push({ ms: t.tileMs !== undefined ? t.tileMs : t.rawTileMs,
-                   x: (w.x0 + w.x1) / 2, z: (w.z0 + w.z1) / 2,
+                   x: bx, z: bz,
                    err: bpt, map: t.map, kind: t.kind, online: t.online, roster: t.roster });
         continue;
       }
@@ -289,6 +295,40 @@ window.DV = window.DV || {};
     return out;
   }
 
+  /* One-to-one gated association, independently implemented. SORT section 3.3
+     motivates the constraint, not this distance model. Research and limits:
+     docs/research/2026-10-15-tracking.md. Rows <= columns; each row has its own
+     unmatched column, so impossible links are never forced. */
+  function minimumAssignment(costs) {
+    if (!costs.length) return [];
+    var n = costs.length, m = costs[0].length;
+    var u = Array(n + 1).fill(0), v = Array(m + 1).fill(0);
+    var p = Array(m + 1).fill(0), way = Array(m + 1).fill(0);
+    for (var i = 1; i <= n; i++) {
+      p[0] = i;
+      var j0 = 0, minv = Array(m + 1).fill(Infinity), used = Array(m + 1).fill(false);
+      do {
+        used[j0] = true;
+        var i0 = p[j0], delta = Infinity, j1 = 0;
+        for (var j = 1; j <= m; j++) {
+          if (used[j]) continue;
+          var cur = costs[i0 - 1][j - 1] - u[i0] - v[j];
+          if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
+          if (minv[j] < delta) { delta = minv[j]; j1 = j; }
+        }
+        for (j = 0; j <= m; j++) {
+          if (used[j]) { u[p[j]] += delta; v[j] -= delta; }
+          else minv[j] -= delta;
+        }
+        j0 = j1;
+      } while (p[j0] !== 0);
+      do { j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0);
+    }
+    var result = Array(n).fill(-1);
+    for (var c = 1; c <= m; c++) if (p[c]) result[p[c] - 1] = c - 1;
+    return result;
+  }
+
   function buildTracks(model, opts) {
     opts = opts || {};
     /* 60s, not 20s. The calibration session showed why: per-20s-slice centroids
@@ -298,7 +338,10 @@ window.DV = window.DV || {};
        session ground truth scores 60s best on every metric (fewest spurious
        tracks, best roster agreement, no phantom modes). */
     var sliceMs = opts.sliceMs === undefined ? 60000 : opts.sliceMs;
-    var maxGapMs = opts.maxGapMs === undefined ? 60000 : opts.maxGapMs;
+    // Extending this to three slices raised the saved fast-run p50 error from
+    // 81 to 157 blocks and invented extra crowded-run crossings. Keep geometry
+    // conservative; retain identity across nearby fragments separately below.
+    var maxGapMs = opts.maxGapMs === undefined ? sliceMs : opts.maxGapMs;
     // A player cannot cross more than this many tiles between slices. 12 tiles
     // over 20s is ~4.8 blocks/s, near sprinting; boats and elytra get the slack
     // from maxDist scaling with the slice length.
@@ -307,11 +350,60 @@ window.DV = window.DV || {};
        the track and surface as events. The old 4.8 b/s cap silently broke tracks
        on an ordinary sprint. */
     var maxStep = opts.maxStep === undefined ? Math.max(64, 9 * (sliceMs / 1000)) : opts.maxStep;
-    // Twice the measured load-disc radius (86 blocks), so one player's disc
-    // stays whole while two players in different places stay apart.
-    var clusterRadius = opts.clusterRadius === undefined ? 176 : opts.clusterRadius;
+    /* Was 176 -- twice the measured load-disc radius, reasoned from the disc
+       alone. Measured on the test bed (three scripted players, 1,541 renders,
+       positions known to the block) a wider radius is better on every count:
+
+         radius   p50     p90    attribution
+            88   123b    408b        64%
+           176    62b    396b        65%
+           240    59b    192b        67%
+           320    59b    192b        95%
+
+       The reasoning behind 176 was not wrong about the disc; it was wrong about
+       what splits a disc. A player crossing fresh ground generates chunks in a
+       spread wider than the disc they sit in, and cutting at twice the radius
+       chopped ONE player's field into fragments that then competed with each
+       other for the same name. Merging them costs nothing real: two players
+       close enough to fall in one cluster at 240 blocks could not be told apart
+       at 176 either -- the estimate simply claimed they could. */
+    var clusterRadius = opts.clusterRadius === undefined ? 240 : opts.clusterRadius;
     var minPoints = opts.minPoints === undefined ? 3 : opts.minPoints;
-    var kinds = opts.kind || "load";
+    /* WHICH RENDERS COUNT AS EVIDENCE -- decided by how many there are, not by
+       a constant, because the two servers measured disagree and both are right
+       about themselves.
+
+       A tile alone on a chunk boundary is what Dynmap draws when somebody walks
+       into new ground; a cluster of tiles is usually somebody building. Keeping
+       only the first kind filters out a neighbour's construction site, which is
+       worth doing WHEN THERE ARE ENOUGH OF THEM:
+
+                          load share   only loads          every render
+         production          68.2%     125b, 88% named     125b, 71% named
+         test bed (plains)   15.3%      91b, 27% named      37b, 100% named
+         test bed (peaks)     7.9%     -- starved --
+
+       On a long-lived server most ground is already generated, so a load tile
+       is a rare and meaningful event and two thirds of renders are loads. A
+       player exploring fresh terrain inverts that: chunks generate in dense
+       clusters, almost nothing is "isolated", and the filter throws away 90% of
+       the evidence to keep a handful of samples that are not even the ones it
+       thinks they are.
+
+       So the rule is a starvation test. Above the threshold the classifier is
+       doing its job and is trusted; below it there are not enough loads to
+       build a position out of, and every render is better evidence than a
+       filtered few. The gap between the two populations (68% against 8-15%) is
+       wide enough that the line can sit anywhere sensible between them. */
+    var kinds = opts.kind || "auto";
+    if (kinds === "auto") {
+      var loadN = 0, totalN = 0;
+      for (var ki = 0; ki < model.tiles.length; ki++) {
+        if (model.tiles[ki].kind === "load") loadN++;
+        totalN++;
+      }
+      kinds = (totalN && loadN / totalN >= 0.35 && loadN >= minPoints * 3) ? "load" : "all";
+    }
 
     /* EVERY POINT IN THE LOG, ALWAYS. There is deliberately no from/to here.
        Almost nothing in this file is a local decision: attribution resolves by
@@ -446,32 +538,8 @@ window.DV = window.DV || {};
 
     /* ---- 2. link centroids across slices into tracks ------------------- */
     var open = [], done = [], nextId = 1;
-    for (var n = 0; n < nodes.length; n++) {
-      var nd = nodes[n];
-      for (var k2 = open.length - 1; k2 >= 0; k2--) {
-        if (nd.ms - open[k2].lastMs > maxGapMs) { done.push(open[k2]); open.splice(k2, 1); }
-      }
-      /* Linking is O(nodes x open). If a pathological input leaves hundreds of
-         tracks open at once the whole build crawls, so retire the stalest rather
-         than degrade without saying why. */
-      if (open.length > 64) {
-        open.sort(function (x, y) { return x.lastMs - y.lastMs; });
-        while (open.length > 64) done.push(open.shift());
-      }
-      var best = null, bestD = Infinity;
-      for (k2 = 0; k2 < open.length; k2++) {
-        var elapsed = Math.max(1, (nd.ms - open[k2].lastMs) / sliceMs);
-        var d = Math.hypot(nd.cx - open[k2].lastTx, nd.cz - open[k2].lastTz);
-        if (d <= maxStep * elapsed && d < bestD) { bestD = d; best = open[k2]; }
-      }
-      if (!best) {
-        best = { id: nextId++, points: [], startMs: nd.ms, lastMs: nd.ms,
-                 lastTx: nd.cx, lastTz: nd.cz, minTx: nd.cx, maxTx: nd.cx,
-                 minTz: nd.cz, maxTz: nd.cz, dist: 0, chunks: 0 };
-        open.push(best);
-      } else {
-        best.dist += bestD;
-      }
+    function appendNode(best, nd) {
+      if (best.points.length) best.dist += Math.hypot(nd.cx - best.lastTx, nd.cz - best.lastTz);
       best.points.push({ ms: nd.ms, tx: nd.cx, tz: nd.cz, radius: nd.radius, err: nd.err,
                          chunks: nd.chunks, online: nd.online, roster: nd.roster });
       best.chunks += nd.chunks;
@@ -480,6 +548,79 @@ window.DV = window.DV || {};
       if (nd.cx > best.maxTx) best.maxTx = nd.cx;
       if (nd.cz < best.minTz) best.minTz = nd.cz;
       if (nd.cz > best.maxTz) best.maxTz = nd.cz;
+      var snap = DV.snapshotAt && DV.snapshotAt(model, nd.ms);
+      if (snap && !snap.truncated && snap.roster.length) {
+        // Identity feasibility spans the track, not just its last two samples.
+        // A -> A+B -> B is a handoff even though adjacent rosters intersect.
+        best._rosterPossible = best._rosterPossible
+          ? best._rosterPossible.filter(function (nm) { return snap.roster.indexOf(nm) >= 0; })
+          : snap.roster.slice();
+      }
+    }
+    function compatible(tr, nd) {
+      if (!DV.snapshotAt) return true;
+      var a = DV.snapshotAt(model, tr.lastMs), b = DV.snapshotAt(model, nd.ms);
+      if (a && b && model.uncoveredMs && model.uncoveredMs(tr.lastMs, nd.ms) > (model.retentionMs || 28000)) return false;
+      if (!a || !b || a.truncated || b.truncated || b.resumed) return !b || !b.resumed;
+      // Slice midpoints can precede a join by half a slice after render-delay
+      // correction. An empty edge sample must not discard that first anchor.
+      if (!a.roster.length || !b.roster.length) return true;
+      if (opts.cumulativeRoster !== false && tr._rosterPossible && !tr._rosterPossible.some(function (nm) { return b.roster.indexOf(nm) >= 0; })) return false;
+      // Complete disjoint rosters prove that the old identity cannot continue.
+      // A truncated sample does not prove a departure.
+      return a.roster.some(function (nm) { return b.roster.indexOf(nm) >= 0; });
+    }
+    for (var n = 0; n < nodes.length;) {
+      var batch = [], batchMs = nodes[n].ms;
+      while (n < nodes.length && nodes[n].ms === batchMs) batch.push(nodes[n++]);
+      // Stable ties must not depend on the server's tile emission order.
+      batch.sort(function (a, b) { return a.cx - b.cx || a.cz - b.cz; });
+      for (var k2 = open.length - 1; k2 >= 0; k2--) {
+        if (batchMs - open[k2].lastMs > maxGapMs) { done.push(open[k2]); open.splice(k2, 1); }
+      }
+      /* Linking is O(nodes x open). If a pathological input leaves hundreds of
+         tracks open at once the whole build crawls, so retire the stalest rather
+         than degrade without saying why. */
+      if (open.length > 64) {
+        open.sort(function (x, y) { return x.lastMs - y.lastMs; });
+        while (open.length > 64) done.push(open.shift());
+      }
+      var unmatched = (open.length + 1) * 4, impossible = unmatched * (open.length + 1) * 4;
+      var costs = open.map(function (tr) {
+        var elapsed = (batchMs - tr.lastMs) / sliceMs;
+        return batch.map(function (nd) {
+          var d = Math.hypot(nd.cx - tr.lastTx, nd.cz - tr.lastTz);
+          if (elapsed <= 0 || d > maxStep * elapsed || !compatible(tr, nd)) return impossible;
+          var predicted = d;
+          // Motion helps only when measured displacement clears the error bars.
+          // A noisy stationary disc must never acquire a confident velocity.
+          if (tr.points.length >= 2 && opts.predictMotion !== false) {
+            var prev = tr.points[tr.points.length - 2], last = tr.points[tr.points.length - 1];
+            var dt = last.ms - prev.ms, dx = last.tx - prev.tx, dz = last.tz - prev.tz;
+            if (dt > 0 && Math.hypot(dx, dz) > prev.err + last.err && Math.hypot(dx, dz) / dt <= maxStep / sliceMs) {
+              var f = Math.min(1, (batchMs - tr.lastMs) / dt);
+              predicted = Math.hypot(nd.cx - tr.lastTx - dx * f, nd.cz - tr.lastTz - dz * f);
+            }
+          }
+          return (d * 0.25 + Math.min(predicted, maxStep * elapsed) * 0.75) / (maxStep * elapsed);
+        }).concat(Array(open.length).fill(unmatched));
+      });
+      var matches = minimumAssignment(costs), consumed = new Set();
+      for (k2 = 0; k2 < matches.length; k2++) {
+        var col = matches[k2];
+        if (col < 0 || col >= batch.length || costs[k2][col] >= unmatched) continue;
+        appendNode(open[k2], batch[col]);
+        consumed.add(col);
+      }
+      for (var bi = 0; bi < batch.length; bi++) {
+        if (consumed.has(bi)) continue;
+        var nd = batch[bi];
+        var fresh = { id: nextId++, points: [], startMs: nd.ms, lastMs: nd.ms,
+          lastTx: nd.cx, lastTz: nd.cz, minTx: nd.cx, maxTx: nd.cx,
+          minTz: nd.cz, maxTz: nd.cz, dist: 0, chunks: 0 };
+        appendNode(fresh, nd);
+        open.push(fresh);
+      }
     }
     done = done.concat(open);
 
@@ -514,6 +655,17 @@ window.DV = window.DV || {};
           if (overlap <= 0) continue;
           var pa = meanPos(A), pb = meanPos(B);
           if (Math.hypot(pa.x - pb.x, pa.z - pb.z) > clusterRadius) continue;
+          // Equal whole-track means do not imply one player: crossing paths can
+          // have identical means while being hundreds of blocks apart at once.
+          var ai = 0, bj = 0, separated = false;
+          while (ai < A.points.length && bj < B.points.length) {
+            var ap = A.points[ai], bp = B.points[bj];
+            if (ap.ms < bp.ms) { ai++; continue; }
+            if (bp.ms < ap.ms) { bj++; continue; }
+            if (Math.hypot(ap.tx - bp.tx, ap.tz - bp.tz) > clusterRadius) { separated = true; break; }
+            ai++; bj++;
+          }
+          if (separated) continue;
           // fold B into A and recompute everything derived from the points
           A.points = A.points.concat(B.points).sort(function (u, v) { return u.ms - v.ms; });
           /* Fragments from one build share slice midpoints, so after the sort the
@@ -560,6 +712,14 @@ window.DV = window.DV || {};
     }
 
     var tracks = done.filter(function (tr) { return tr.points.length >= minPoints; });
+    /* THE REVIEWER'S OWN ANSWERS, bound to the data before anything is read off
+       it. bindOverrides fixes which track each one landed on; the moves are
+       applied here, because a corrected position has to be in place before
+       attribution judges what could have got there and before the path is
+       settled around it. Nothing happens at all when no overrides are passed,
+       which is how the scoring tools run. */
+    var overrides = bindOverrides(tracks, opts.overrides || [], sliceMs, clusterRadius);
+    applyMoves(overrides);
     tracks.forEach(function (tr) {
       tr.durationMs = tr.lastMs - tr.startMs;
       tr.spanTiles = Math.hypot(tr.maxTx - tr.minTx, tr.maxTz - tr.minTz);
@@ -572,13 +732,157 @@ window.DV = window.DV || {};
       tr.loadRadiusBlocks = Math.round(rsum / tr.points.length);
       tr.speedBlocksPerSec = tr.durationMs > 0 ? tr.blocksTravelled / (tr.durationMs / 1000) : 0;
     });
-    attributeTracks(tracks, model, opts, sliceMs);
+    attributeTracks(tracks, model, opts, sliceMs, overrides);
 
     // Settle the path before reading anything off it, then label every leg and
     // lift the impossible ones out as events.
     tracks.forEach(function (tr) { steadyPath(tr, opts); });
     tracks.forEach(function (tr) { annotateTrack(tr, model, opts); });
+    tracks.overrides = overrides;    // orphans included, so the page can say so
     return tracks;
+  }
+
+  /* ==========================================================================
+     WHAT THE REVIEWER SAID
+     --------------------------------------------------------------------------
+     Everything above works from renders alone, and there is a floor to what
+     renders can settle. Three people online, one disc of loaded chunks, nothing
+     to separate them: the model is right to say "unattributed", and a person
+     who knows whose base that is can still be right to say "that is Steve".
+     This is where the second kind of answer gets in -- as its own kind, never
+     disguised as the first.
+
+     WHY NOT tr.id. The linker numbers tracks with a counter as it goes
+     (nextId++). The log grows every poll, merges fold one track into another
+     and its number simply disappears, and a parameter change renumbers
+     everything. An override keyed on "#1389" would be pointing at a different
+     path within the hour, silently.
+
+     WHAT IS STABLE is the slicing: a point's time is
+     floor(ms / sliceMs) * sliceMs + sliceMs/2, an absolute grid that does not
+     depend on what data exists, and positions are stored in WORLD blocks, so
+     they survive a switch between map types as well. An override therefore
+     remembers WHEN and WHERE it was made -- a moment and a place, both of which
+     are facts about the world -- and re-finds its track on every build. If the
+     data around it changes enough that nothing matches, it is kept and reported
+     as orphaned rather than quietly dropped: a judgement the reviewer made is
+     not something to lose because the linker drew a slightly different line. */
+  function bindOverrides(tracks, list, sliceMs, radius) {
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var o = list[i];
+      // A group region preserves ambiguity and must never bind to one path.
+      if (o && o.kind === "region") continue;
+      if (!o || !isFinite(o.ms)) continue;
+      var b = { rec: o, id: o.id, kind: o.kind, scope: o.scope, player: o.player || "",
+                ms: o.ms, ax: o.ax, az: o.az, x: o.x, z: o.z, note: o.note || "",
+                mech: o.mech || "", bMs: o.bMs, bx: o.bx, bz: o.bz,
+                track: null, point: null, distance: NaN, orphan: true,
+                toTrack: null, toPoint: null };
+      /* TIME FIRST, distance only to break a tie.
+         Ranking on distance alone looked equivalent and was not: the path is
+         settled before it is drawn, and settling holds a run of points at one
+         averaged position while the player stands still. So several points
+         carry the SAME coordinates, the anchor matches all of them equally, and
+         "nearest" silently picked whichever came first -- a move made at
+         18:46:30 bound itself to the point at 18:45:30 and corrected the wrong
+         minute. The moment is the specific half of an anchor; the place is what
+         tells two players in the same minute apart. */
+      var hit = nearestPoint(tracks, o.ms, o.ax, o.az, sliceMs, radius);
+      if (hit) { b.track = hit.track; b.point = hit.point; b.distance = hit.d; b.timeOffMs = hit.dt; }
+      /* A crossing is only bound when BOTH ends are. Half of one is not a
+         weaker version of the claim, it is a different claim -- "they left
+         here" with nowhere to arrive -- so it counts as orphaned and says so
+         rather than being applied to whatever the other end drifted onto. */
+      if (b.kind === "link" || b.kind === "unlink") {
+        var hitB = nearestPoint(tracks, o.bMs, o.bx, o.bz, sliceMs, radius);
+        if (hitB) { b.toTrack = hitB.track; b.toPoint = hitB.point; b.toDistance = hitB.d; }
+        b.orphan = !(b.track && b.toTrack);
+        if (b.track && b.toTrack && b.track === b.toTrack) {
+          // Both ends on one path means the linker already joined them: there is
+          // no jump to name. Reported rather than applied.
+          b.orphan = true;
+          b.sameTrack = true;
+        }
+      } else {
+        b.orphan = !b.track;
+      }
+      out.push(b);
+    }
+    return out;
+  }
+
+  /* The point an anchor names: nearest in TIME first, distance only to break a
+     tie. Ranking on distance alone looked equivalent and was not -- the path is
+     settled before it is drawn, and settling holds a run of points at one
+     averaged position while the player stands still, so several points match an
+     anchor equally well and "nearest" silently picked whichever came first. A
+     move made at 18:46:30 bound itself to the point at 18:45:30 and corrected
+     the wrong minute. The moment is the specific half of an anchor; the place
+     is what tells two players in the same minute apart. */
+  function nearestPoint(tracks, ms, ax, az, sliceMs, radius) {
+    if (!isFinite(ms) || !isFinite(ax) || !isFinite(az)) return null;
+    var best = null, bestT = Infinity, bestD = Infinity;
+    for (var t = 0; t < tracks.length; t++) {
+      var pts = tracks[t].points;
+      for (var p = 0; p < pts.length; p++) {
+        /* One slice either side. The anchor was taken from a point, so an exact
+           hit is the normal case; the tolerance is for a rebuild that
+           re-clustered the neighbourhood slightly, not for guessing. */
+        var dt = Math.abs(pts[p].ms - ms);
+        if (dt > sliceMs) continue;
+        var d = Math.hypot(pts[p].tx - ax, pts[p].tz - az);
+        if (d > radius) continue;
+        if (dt > bestT || (dt === bestT && d >= bestD)) continue;
+        bestT = dt; bestD = d;
+        best = { track: tracks[t], point: pts[p], d: d, dt: dt };
+      }
+    }
+    return best;
+  }
+
+  /* A move says the estimate was wrong and the player was HERE. The raw
+     estimate stays on rx/rz like every other quietened point -- nothing in this
+     file destroys what was measured -- and the pin is what the path, the
+     attribution and the drawn line all use from here on. */
+  function applyMoves(bound) {
+    var touched = [];
+    for (var i = 0; i < bound.length; i++) {
+      var b = bound[i];
+      if (b.kind !== "move" || !b.point) continue;
+      b.point.pinned = true;
+      b.point.pinnedBy = b.id;
+      // What the renders actually said, kept so the correction can be shown as
+      // a correction -- "moved 240 blocks" -- and never silently swallowed.
+      b.point.ex = b.point.tx; b.point.ez = b.point.tz;
+      b.point.movedBlocks = Math.round(Math.hypot(b.x - b.point.tx, b.z - b.point.tz));
+      b.movedBlocks = b.point.movedBlocks;
+      b.point.tx = b.x; b.point.tz = b.z;
+      if (touched.indexOf(b.track) < 0) touched.push(b.track);
+    }
+    touched.forEach(rederive);
+  }
+
+  /* Everything downstream reads the extent and the distance off the points, so
+     a moved point means both have to be worked out again. */
+  function rederive(tr) {
+    var pts = tr.points;
+    tr.dist = 0;
+    tr.minTx = tr.maxTx = pts[0].tx; tr.minTz = tr.maxTz = pts[0].tz;
+    for (var i = 0; i < pts.length; i++) {
+      if (i) tr.dist += Math.hypot(pts[i].tx - pts[i - 1].tx, pts[i].tz - pts[i - 1].tz);
+      if (pts[i].tx < tr.minTx) tr.minTx = pts[i].tx;
+      if (pts[i].tx > tr.maxTx) tr.maxTx = pts[i].tx;
+      if (pts[i].tz < tr.minTz) tr.minTz = pts[i].tz;
+      if (pts[i].tz > tr.maxTz) tr.maxTz = pts[i].tz;
+    }
+    tr.lastTx = pts[pts.length - 1].tx;
+    tr.lastTz = pts[pts.length - 1].tz;
+    tr._mean = null;
+    tr.blocksTravelled = Math.round(tr.dist);
+    tr.spanTiles = Math.hypot(tr.maxTx - tr.minTx, tr.maxTz - tr.minTz);
+    tr.speedBlocksPerSec = tr.durationMs > 0 ? tr.blocksTravelled / (tr.durationMs / 1000) : 0;
+    return tr;
   }
 
   /* ==========================================================================
@@ -631,12 +935,20 @@ window.DV = window.DV || {};
     if (opts.steadyPath === false) return tr;
     var pts = tr.points;
     if (!pts || pts.length < 2) return tr;
+    /* A pinned point keeps the position it was given -- rx/rz included, so the
+       running mean below treats it as the reading rather than smoothing back
+       toward an estimate the reviewer has already rejected. The measured
+       centroid is not lost: applyMoves left it on ex/ez. */
     for (var i = 0; i < pts.length; i++) { pts[i].rx = pts[i].tx; pts[i].rz = pts[i].tz; }
 
     var ax = pts[0].rx, az = pts[0].rz, n = 1;
     pts[0].tx = ax; pts[0].tz = az;
     for (i = 1; i < pts.length; i++) {
       var p = pts[i];
+      /* An assertion, not an estimate. It starts a fresh run rather than being
+         averaged into where we thought they were: "they were HERE" is exactly
+         the confirmed move the rule below is looking for. */
+      if (p.pinned) { ax = p.rx; az = p.rz; n = 1; p.tx = ax; p.tz = az; continue; }
       var sig = Math.max(24, Math.hypot(p.err || 0, pts[i - 1].err || 0));
       var d = Math.hypot(p.rx - ax, p.rz - az);
 
@@ -713,7 +1025,7 @@ window.DV = window.DV || {};
      before logging out. This only ever ADDS evidence; it never eliminates. */
   var EDGE_WINDOW_MS = 300000;
 
-  function attributeTracks(tracks, model, opts, sliceMs) {
+  function attributeTracks(tracks, model, opts, sliceMs, bound) {
     opts = opts || {};
     var edge = opts.edgeWindowMs === undefined ? EDGE_WINDOW_MS : opts.edgeWindowMs;
     var snaps = model.snapshots || [];
@@ -730,21 +1042,42 @@ window.DV = window.DV || {};
 
        Intervals also say the thing we actually mean: was this person online for
        the whole stretch the track covers. */
-    var spans = onlineSpans(snaps);
+    var spans = onlineSpans(snaps, model.feedEvents);
     var slack = sliceMs;                     // one slice of edge slop, both ends
     tracks.forEach(function (tr) {
       tr.candidates = []; tr.viable = []; tr.player = null; tr.confident = false;
       tr.attribution = "";
+      tr.exclusionUncertain = false;
+      // Cleared per pass, not per build: a track object outlives an override
+      // being deleted, and a stale pin left on it would be indistinguishable
+      // from a live one.
+      tr.pinnedBy = null; tr.pinNote = ""; tr.conflict = "";
+      tr.bias = null; tr.biasId = null; tr.biasNote = ""; tr.biasRefused = "";
       free.push(tr);
 
-      var lo = tr.startMs + slack, hi = tr.lastMs - slack;
-      if (lo > hi) { lo = hi = (tr.startMs + tr.lastMs) / 2; }
-      var seen = new Map();
+      /* DV.snapshotAt, not atOrBefore: a sample only describes a moment we were
+         watching. The feed replays its buffer after a restart, so a track's
+         first points can predate the tracker being up at all, and reading the
+         roster back through that hole put fifteen-day-old names on a track from
+         this afternoon -- then elimination handed it to one of them. No roster
+         there means no candidates from there, which is the honest input. */
+      var seen = new Map(), firstKnownMs = Infinity, rosterUncertain = false;
       tr.points.forEach(function (p) {
-        var s = M.atOrBefore(snaps, p.ms);
-        if (!s) return;
+        var s = DV.snapshotAt(model, p.ms);
+        if (!s) { rosterUncertain = true; return; }
+        if (s.truncated) rosterUncertain = true;
+        if (p.ms < firstKnownMs) firstKnownMs = p.ms;
         for (var i = 0; i < s.roster.length; i++) seen.set(s.roster[i], (seen.get(s.roster[i]) || 0) + 1);
       });
+      /* Viability is asked of the part of the track we could see a roster for.
+         Judged over the whole span instead, a track that begins in the replayed
+         buffer disqualifies everyone -- nobody's session covers a stretch that
+         has no sessions recorded in it -- and the "nobody covers it" fallback
+         below then restores every candidate, which is how the stale names got
+         their second chance. */
+      var lo = Math.max(tr.startMs, isFinite(firstKnownMs) ? firstKnownMs : tr.startMs) + slack;
+      var hi = tr.lastMs - slack;
+      if (lo > hi) { lo = hi = Math.min(Math.max((tr.startMs + tr.lastMs) / 2, lo - slack), tr.lastMs); }
       tr.candidates = Array.from(seen.entries())
         .sort(function (a, b) { return b[1] - a[1]; })
         .map(function (e) { return e[0]; });
@@ -756,7 +1089,8 @@ window.DV = window.DV || {};
       /* Nobody covers the whole span. That happens where the roster itself is
          unreliable (a capped sample, a ping outage mid-track), and eliminating
          everyone would be reading a hole in the data as a fact about people. */
-      if (!tr.viable.length) tr.viable = tr.candidates.slice();
+      if (!tr.viable.length && rosterUncertain) tr.viable = tr.candidates.slice();
+      tr.rosterUncertain = rosterUncertain;
     });
 
     // Time order, so the resolution runs forwards and the reachability check
@@ -849,9 +1183,46 @@ window.DV = window.DV || {};
         if (u === tr || u.player) continue;
         if (!overlap(tr, u)) continue;
         var k = u.viable.indexOf(name);
-        if (k >= 0) u.viable.splice(k, 1);
+        if (k >= 0) { u.viable.splice(k, 1); if (!confident) u.exclusionUncertain = true; }
       }
     }
+
+    /* ---- what the reviewer asserted, before any rule runs ----------------
+       A "player" override is a certainty from outside the signal, so it goes in
+       exactly where a certainty goes: through assign(), which strips that name
+       from every track running alongside. That is the point of putting it here
+       rather than painting the label on afterwards -- one pin can settle its
+       neighbours by elimination, which is the same machinery the model uses on
+       itself.
+
+       It is NOT checked against reachability or the roster first. The reviewer
+       may know about a stasis pearl, a name change, a vanished admin -- things
+       the renders cannot see. What the check does instead is SAY SO: a pin that
+       the geometry or the roster argues with keeps a conflict on it, and the
+       panel shows both. Refusing outright would be the model overruling the
+       person; hiding the disagreement would be the person overruling the
+       evidence without ever seeing it. */
+    (bound || []).forEach(function (b) {
+      if (b.kind !== "player" || !b.track || !b.player) return;
+      b.track.pinnedBy = b.id;
+      b.track.pinNote = b.note || "";
+      if (!reachable(b.track, b.player)) {
+        b.conflict = b.player + " would have had to cross more ground than anything travels to be here";
+      } else if (b.track.candidates.length && b.track.candidates.indexOf(b.player) < 0) {
+        b.conflict = b.player + " is not in any roster this track was seen under";
+      }
+      b.track.conflict = b.conflict || "";
+      assign(b.track, b.player, "you set this" + (b.note ? ": " + b.note : ""), true);
+    });
+    /* A "likely" is the other kind of thing entirely and does NOT go in here.
+       It is a preference, not an assertion, so it waits for rule (a2) below,
+       where it decides between candidates that are all still standing. */
+    (bound || []).forEach(function (b) {
+      if (b.kind !== "likely" || !b.track || !b.player) return;
+      b.track.bias = b.player;
+      b.track.biasId = b.id;
+      b.track.biasNote = b.note || "";
+    });
 
     /* One round can only resolve so much, and every resolution can unlock
        another, so the cap has to scale with the work rather than be a round
@@ -882,7 +1253,84 @@ window.DV = window.DV || {};
         assign(tr, tr.viable[0],
           tr.candidates.length === 1
             ? "the only player online for the whole track"
-            : "the only candidate left once the others were ruled out", true);
+            : "the only candidate covering the whole segment; activity from other players may share this footprint",
+          tr.candidates.length === 1 && !tr.exclusionUncertain && !tr.rosterUncertain);
+        changed = true;
+      }
+      if (changed) continue;
+
+      // Bounded identity memory does not invent points through missing renders.
+      // Only a unique nearby known owner in the SAME online session can carry
+      // forward. A quit/rejoin or coverage hole prevents this propagation.
+      for (i = 0; i < free.length; i++) {
+        tr = free[i];
+        if (tr.player || !tr.points.length) continue;
+        var owners = new Set();
+        for (var mi = 0; mi < free.length; mi++) {
+          var old = free[mi];
+          if (!old.player || old === tr || old.lastMs >= tr.startMs) continue;
+          var silence = tr.startMs - old.lastMs;
+          if (silence > (opts.identityMemoryMs === undefined ? 180000 : opts.identityMemoryMs)) continue;
+          if (tr.viable.indexOf(old.player) < 0) continue;
+          if (Math.hypot(tr.points[0].tx - old.lastTx, tr.points[0].tz - old.lastTz) > DISC_BLOCKS) continue;
+          if (model.uncoveredMs && model.uncoveredMs(old.lastMs, tr.startMs) > 0) continue;
+          var sameSession = (spans.get(old.player) || []).some(function (s) { return s[0] <= old.lastMs && s[1] >= tr.startMs; });
+          if (sameSession) owners.add(old.player);
+        }
+        if (owners.size !== 1) continue;
+        var remembered = Array.from(owners)[0];
+        if (!reachable(tr, remembered)) continue;
+        assign(tr, remembered, "nearby activity resumed within the same online session; movement during the gap was unobserved", false);
+        changed = true;
+      }
+      if (changed) continue;
+
+      // An observed solo interval anchors an already continuous track even
+      // after more players join. The old whole-span test threw that information
+      // away by allowing a slice of slack at both ends. Preserve its qualified
+      // identity rather than restarting attribution from all later names.
+      for (i = 0; i < free.length; i++) {
+        tr = free[i];
+        // Experimental only. Elgeis replay showed that a solo roster at one
+        // point can anchor ambient renders thousands of blocks from the player.
+        // Disabled by default; see the dated research note and ablation report.
+        if (opts.soloAnchors !== true) continue;
+        if (tr.player) continue;
+        var solo = new Set();
+        tr.points.forEach(function (p) {
+          var s = DV.snapshotAt(model, p.ms);
+          if (s && !s.truncated && s.count === 1 && s.roster.length === 1) solo.add(s.roster[0]);
+        });
+        if (solo.size !== 1) continue;
+        var anchored = Array.from(solo)[0];
+        if (tr.viable.indexOf(anchored) < 0 || !reachable(tr, anchored)) continue;
+        assign(tr, anchored, "continuous activity anchored while " + anchored + " was the only named player online; later activity may share this footprint", false);
+        changed = true;
+      }
+      if (changed) continue;
+
+      /* (a2) the reviewer's read of it, where the evidence has run out.
+
+         Above rule (b), because a person who watched this server is better
+         evidence than "the track happens to stop near the time somebody logged
+         off" -- but strictly below (a), because elimination is a proof and a
+         hunch is not. The bias only ever picks from names that are STILL
+         VIABLE: if the roster says they were not online, or the geometry says
+         they could not have got there, the hunch loses and says why. That
+         refusal is recorded rather than ignored -- being told "no, and here is
+         the reason" is the whole value of marking a guess as a guess. */
+      for (i = 0; i < free.length; i++) {
+        tr = free[i];
+        if (tr.player || !tr.bias) continue;
+        if (tr.viable.indexOf(tr.bias) < 0) {
+          tr.biasRefused = tr.bias + " was not online for all of this track";
+          continue;
+        }
+        if (!reachable(tr, tr.bias)) {
+          tr.biasRefused = tr.bias + " could not have crossed the ground in time";
+          continue;
+        }
+        assign(tr, tr.bias, "you marked this likely" + (tr.biasNote ? ": " + tr.biasNote : ""), false);
         changed = true;
       }
       if (changed) continue;
@@ -913,24 +1361,10 @@ window.DV = window.DV || {};
       }
       if (changed) continue;
 
-      /* (c) from the player's side. If someone is a candidate on exactly one
-         unclaimed track anywhere in the window, that track is theirs: they were
-         online and they loaded chunks somewhere. */
-      var byName = new Map();
-      for (i = 0; i < free.length; i++) {
-        if (free[i].player) continue;
-        for (var j = 0; j < free[i].viable.length; j++) {
-          var nm = free[i].viable[j];
-          if (!byName.has(nm)) byName.set(nm, []);
-          byName.get(nm).push(free[i]);
-        }
-      }
-      byName.forEach(function (list, nm) {
-        if (changed || list.length !== 1) return;
-        if (list[0].player || !reachable(list[0], nm)) return;
-        assign(list[0], nm, "the only track " + nm + " could have made while they were online", false);
-        changed = true;
-      });
+      // Do not infer identity merely because someone appears in exactly one
+      // unclaimed candidate set. Two online players can share one footprint;
+      // that rule assigned the first name in iteration order to their shared
+      // track. The unresolved candidate set is retained for later evidence.
     }
 
     /* Ordering is a presentation detail, but it is also what makes the two
@@ -964,7 +1398,7 @@ window.DV = window.DV || {};
      A truncated sample (the server capping its name list) is not a disconnect,
      so it never closes a span -- treating it as one chopped long sessions into
      dozens of fragments, none of which covered any track. */
-  function onlineSpans(snaps) {
+  function onlineSpans(snaps, feedEvents) {
     var open = new Map(), out = new Map();
     function close(name, endMs) {
       if (!out.has(name)) out.set(name, []);
@@ -973,6 +1407,17 @@ window.DV = window.DV || {};
     }
     for (var i = 0; i < snaps.length; i++) {
       var s = snaps[i], now = new Set(s.roster);
+      /* A snapshot the model marked `resumed` is the first sight of the roster
+         after a stretch nobody was watching. Carrying spans through it claims
+         someone was online for the whole outage on the strength of being there
+         before it and after -- and a span is what decides whether a name is
+         viable for a track, so that claim hands out tracks on both sides of a
+         gap. Everyone open is closed at the last moment we actually saw them;
+         whoever is still here starts a fresh span at this sample. */
+      if (s.resumed && i > 0) {
+        var lastSeenMs = snaps[i - 1].ms;
+        Array.from(open.keys()).forEach(function (nm) { close(nm, lastSeenMs); });
+      }
       if (!s.truncated) {
         Array.from(open.keys()).forEach(function (nm) { if (!now.has(nm)) close(nm, s.ms); });
       }
@@ -980,6 +1425,27 @@ window.DV = window.DV || {};
     }
     // Still listed in the last snapshot: still online, so the span has no end.
     Array.from(open.keys()).forEach(function (nm) { close(nm, Infinity); });
+    var byName = new Map();
+    (feedEvents || []).forEach(function (e) {
+      if (!byName.has(e.player)) byName.set(e.player, []);
+      byName.get(e.player).push(e);
+    });
+    byName.forEach(function (events, name) {
+      events.sort(function (a,b) { return a.ms - b.ms; });
+      var prior = out.get(name) || [], refined = [];
+      // Preserve history before the first directly observed edge. A cached
+      // status sample after a quit cannot extend this identity past the quit.
+      prior.forEach(function (s) {
+        if (s[0] < events[0].ms) refined.push([s[0], Math.min(s[1], events[0].ms)]);
+      });
+      var start = null;
+      events.forEach(function (e) {
+        if (e.type === "join") { if (start === null) start = e.ms; }
+        else if (e.type === "leave" && start !== null) { refined.push([start, e.ms]); start = null; }
+      });
+      if (start !== null) refined.push([start, Infinity]);
+      out.set(name, refined);
+    });
     return out;
   }
 
@@ -1198,33 +1664,166 @@ window.DV = window.DV || {};
     var portals = opts.portals || null;
     var out = [];
 
-    var byStart = tracks.slice().sort(function (a, b) { return a.startMs - b.startMs; });
+    /* The reviewer's crossings. Bound in the same pass as everything else, so
+       they name the same tracks the rest of the build is talking about. */
+    var bound = (opts.overrides || tracks.overrides || []).filter(function (b) {
+      return (b.kind === "link" || b.kind === "unlink") && !b.orphan;
+    });
+    function pairOverride(kind, from, to) {
+      for (var k = 0; k < bound.length; k++) {
+        if (bound[k].kind !== kind) continue;
+        if (bound[k].track === from && bound[k].toTrack === to) return bound[k];
+      }
+      return null;
+    }
+
+    /* Has the reviewer said this departure -- or this arrival -- belongs to a
+       DIFFERENT crossing?
+
+       A person is one person: they leave a place once and turn up once. So a
+       manual link out of A is not just an extra claim alongside the model's
+       A -> B, it CONTRADICTS it, and the same holds at the arriving end. Left
+       unsaid, correcting "this connects to the wrong path" drew both the right
+       answer and the wrong one, which is worse than the wrong one alone. */
+    function contradicted(from, to) {
+      for (var k = 0; k < bound.length; k++) {
+        var b = bound[k];
+        if (b.kind !== "link") continue;
+        if (b.track === from && b.toTrack !== to) return b;
+        if (b.toTrack === to && b.track !== from) return b;
+      }
+      return null;
+    }
+
+    // Research and rejection cases: docs/research/2026-10-19-tracker-accuracy.md.
+    // A name at one endpoint is not evidence for an anonymous crowded endpoint.
+    var sessions = onlineSpans(model.snapshots || [], model.feedEvents);
+    // Index once: long recordings must not rescan every status row per pair.
+    var boundarySet = new Set();
+    (model.snapshots || []).forEach(function (snap) {
+      boundarySet.add(snap.ms);
+      if (isFinite(snap.validUntilMs)) boundarySet.add(snap.validUntilMs);
+    });
+    var statusBoundaries = Array.from(boundarySet).sort(function (a, b) { return a - b; })
+      .map(function (ms) { return {ms:ms}; });
+    function sharedPlayer(a, b) {
+      if (a.player && b.player && a.player !== b.player) return null;
+      if (model.uncoveredMs && model.uncoveredMs(a.lastMs, b.startMs) > 0) return null;
+      var name = a.player || b.player, bothNamed = !!(a.player && b.player);
+      var checks = [a.lastMs, b.startMs];
+      for (var index = M.lowerBound(statusBoundaries, a.lastMs);
+           index < statusBoundaries.length && statusBoundaries[index].ms < b.startMs; index++) {
+        if (statusBoundaries[index].ms > a.lastMs) checks.push(statusBoundaries[index].ms);
+      }
+      for (var c = 0; c < checks.length; c++) {
+        var snap = DV.snapshotAt(model, checks[c]);
+        if (!snap || (snap.resumed && snap.ms > a.lastMs)) return null;
+        if (!bothNamed) {
+          if (snap.truncated || snap.roster.length !== 1 ||
+              Math.max(snap.online || 0, snap.count || 0, snap.roster.length) !== 1) return null;
+          if (name && name !== snap.roster[0]) return null;
+          name = snap.roster[0];
+        }
+      }
+      // Public lifecycle edges also apply when one endpoint was anonymous.
+      return name && (sessions.get(name) || []).some(function (span) {
+        return span[0] <= a.lastMs && span[1] > b.startMs;
+      }) ? name : null;
+    }
+
+    // Resolve the closest temporal continuations first. A continuation consumes
+    // its endpoints even when it needs no portal/teleport explanation.
+    var byStart = tracks.slice().sort(function (a, b) {
+      return a.startMs - b.startMs || String(a.id).localeCompare(String(b.id));
+    });
+    var proposals = [], departures = new Set(), arrivals = new Set();
+    bound.forEach(function (binding) {
+      binding.applied = false;
+      binding.replaced = false;
+      if (binding.kind === "link") {
+        departures.add(binding.track);
+        arrivals.add(binding.toTrack);
+      }
+    });
     for (var i = 0; i < byStart.length; i++) {
       var a = byStart[i];
-      var best = null;
       for (var j = i + 1; j < byStart.length; j++) {
-        var b = byStart[j];
-        if (b.startMs < a.lastMs) continue;
-        if (b.startMs - a.lastMs > maxGapMs) break;
-        // Same player, as far as the roster can say. If either end is
-        // unattributed, fall back to requiring that no one else was online.
-        if (a.player && b.player && a.player !== b.player) continue;
-        if (!best || b.startMs < best.startMs) best = b;
+        var b = byStart[j], gap = b.startMs - a.lastMs;
+        if (gap <= 0) continue;
+        if (gap > maxGapMs) break;
+        var no = pairOverride("unlink", a, b);
+        if (no) { no.applied = true; continue; }
+        var moved = contradicted(a, b);
+        if (moved) { moved.replaced = true; continue; }
+        var owner = sharedPlayer(a, b);
+        if (owner) proposals.push({from:a, to:b, owner:owner, gap:gap});
       }
-      if (!best) continue;
+    }
+    proposals.sort(function (a, b) {
+      return a.gap - b.gap || a.to.startMs - b.to.startMs ||
+        String(a.from.id).localeCompare(String(b.from.id)) ||
+        String(a.to.id).localeCompare(String(b.to.id));
+    });
+    proposals.forEach(function (proposal) {
+      var a = proposal.from, b = proposal.to;
+      if (departures.has(a) || arrivals.has(b)) return;
+      departures.add(a); arrivals.add(b);
+      var ev = makeEvent(a, a.points[a.points.length - 1], b, b.points[0], false);
+      if (ev) { ev.player = proposal.owner; out.push(ev); }
+    });
 
-      var dt = (best.startMs - a.lastMs) / 1000;
-      var dist = Math.hypot(best.points[0].tx - a.lastTx, best.points[0].tz - a.lastTz);
-      if (dt <= 0) continue;
+    /* Crossings the model never drew. A reviewer who knows the highway can see
+       a departure and an arrival that the pairing rules threw away -- the gap
+       ran past ten minutes, the two ends were attributed to different people,
+       or the jump was slow enough to look like a walk. Asserting one is the
+       whole point of being able to say something the signal cannot. */
+    for (var q = 0; q < bound.length; q++) {
+      var b2 = bound[q];
+      if (b2.kind !== "link" || b2.applied) continue;
+      var made = makeEvent(b2.track, b2.point, b2.toTrack, b2.toPoint, true);
+      if (!made) continue;
+      decorate(made, b2);
+      b2.applied = true;
+      out.push(made);
+    }
+    out.sort(function (x, y) { return x.ms - y.ms; });
+    return out;
+
+    /* What the reviewer said about a crossing, laid over what was worked out
+       about it. The inferred reading is kept on `wasKind`/`wasExplains` rather
+       than overwritten: being able to see that the model called this a nether
+       crossing and you called it a pearl is the point of recording either. */
+    function decorate(ev, b) {
+      ev.wasKind = ev.kind;
+      ev.wasExplains = ev.explains || "";
+      ev.overrideId = b.id;
+      ev.byHand = true;
+      if (b.mech && b.mech !== "unknown") ev.kind = b.mech;
+      ev.explains = (b.mech && b.mech !== "unknown" ? "you say " + b.mech : "you say this is one crossing") +
+                    (b.note ? ": " + b.note : "");
+      if (b.player) ev.player = b.player;
+      return ev;
+    }
+
+    function makeEvent(a, fromPoint, best, toPoint, forced) {
+      var dt = (toPoint.ms - fromPoint.ms) / 1000;
+      var dist = Math.hypot(toPoint.tx - fromPoint.tx, toPoint.tz - fromPoint.tz);
+      if (dt <= 0) return null;
       var bps = dist / dt;
-      // A plausible walk across the gap needs no special explanation.
-      if (bps < 8 && dist < 512) continue;
+      /* A plausible walk across the gap needs no special explanation -- unless
+         somebody says it happened anyway, which is exactly the crossing the
+         rule below would have thrown away. */
+      var minimumDistance = Math.max(0, dist - positionError(fromPoint) - positionError(toPoint));
+      if (!forced && minimumDistance / dt <= 8) return null;
 
       var ev = {
-        ms: a.lastMs, endMs: best.startMs, gapSec: Math.round(dt),
-        fromTx: a.lastTx, fromTz: a.lastTz, toTx: best.points[0].tx, toTz: best.points[0].tz,
+        ms: fromPoint.ms, endMs: toPoint.ms, gapSec: Math.round(dt),
+        fromTx: fromPoint.tx, fromTz: fromPoint.tz, toTx: toPoint.tx, toTz: toPoint.tz,
         blocks: Math.round(dist), bps: bps,
         fromTrack: a.id, toTrack: best.id,
+        // Both ends are ordinary track points, so a hand-moved position shows
+        // up here too -- the panel says which end you corrected and by how far.
+        fromMoved: fromPoint.movedBlocks || 0, toMoved: toPoint.movedBlocks || 0,
         player: a.player || best.player || null,
         kind: bps >= 80 ? "teleport" : "dimension"
       };
@@ -1239,7 +1838,7 @@ window.DV = window.DV || {};
         if (dist <= 50) ev.kind = "pearl";
       }
       if (portals) {
-        var pFrom = nearestPortal(portals, a.lastTx, a.lastTz);
+        var pFrom = nearestPortal(portals, ev.fromTx, ev.fromTz);
         var pTo = nearestPortal(portals, ev.toTx, ev.toTz);
         ev.portalFrom = pFrom; ev.portalTo = pTo;
         /* Both ends near a public portal is the strongest confirmation available
@@ -1250,8 +1849,8 @@ window.DV = window.DV || {};
            something. At the 256 blocks this used, half the map qualifies and
            several portals are usually in range at once -- it named a portal for
            92 events on coincidence alone. */
-        var errFrom = positionError(a.points[a.points.length - 1]);
-        var errTo = positionError(best.points[0]);
+        var errFrom = positionError(fromPoint);
+        var errTo = positionError(toPoint);
         ev.posErrorBlocks = Math.round(Math.max(errFrom, errTo));
         var sureFrom = pFrom && pFrom.distBlocks <= PORTAL_CONFIRM_BLOCKS && errFrom <= PORTAL_CONFIRM_BLOCKS;
         var sureTo = pTo && pTo.distBlocks <= PORTAL_CONFIRM_BLOCKS && errTo <= PORTAL_CONFIRM_BLOCKS;
@@ -1264,9 +1863,8 @@ window.DV = window.DV || {};
             "arrives " + Math.round(pTo.distBlocks) + " blocks from the public portal \"" + pTo.name + "\"";
         }
       }
-      out.push(ev);
+      return ev;
     }
-    return out;
   }
 
   /* Nelt portals are published in NETHER coordinates; the overworld position is
@@ -1384,6 +1982,6 @@ window.DV = window.DV || {};
     buildTracks: buildTracks, tracksInWindow: tracksInWindow, scoreTracks: scoreTracks,
     annotateTrack: annotateTrack, classifySpeed: classifySpeed, MODES: MODES,
     nearestPortal: nearestPortal, parsePortals: parsePortals, parseHighways: parseHighways,
-    linkEvents: linkEvents
+    linkEvents: linkEvents, minimumAssignment: minimumAssignment, onlineSpans: onlineSpans
   };
 })(window.DV);

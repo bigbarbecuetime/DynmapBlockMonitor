@@ -1,0 +1,3 @@
+# Real protocol clients are controlled by gameplay/play.js. The plugin only
+# records observations; it never gives positions or identities to the tracker.
+passive: true

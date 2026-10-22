@@ -9,3 +9,18 @@ __pycache__/
 *.pyc
 .env
 tracker/.env.*
+# Reviewer judgements about one server's players, not a repo fixture. Unlike
+# calibration/, which is ground truth the tools score against and is committed.
+tracker/overrides/
+
+# The test bed downloads a server and generates worlds: ~1 GB per world, all of
+# it reproducible from setup.py. The scenarios, the harness and the scorers are
+# the repo's; the servers they run are not.
+tracker/testbed/cache/
+tracker/testbed/run/
+tracker/testbed/harness/out/
+tracker/testbed/*.log
+tracker/testbed/*.err
+tracker/testbed/baseline/
+# Scored output of local runs; regenerate with the scorers.
+tracker/testbed/results/

@@ -8,7 +8,7 @@
    viewer exists to test honestly.
 
    Layout, top to bottom:
-     overview   full file span, with the selected window marked (focus+context)
+     selection  analysis window with draggable start/end handles
      tiles band tile changes per bucket, bucketed on CORRECTED tile time
      players    online count as a step function, with join/leave ticks
    ========================================================================= */
@@ -81,14 +81,6 @@ window.DV = window.DV || {};
 
     function xOf(ms) { return (ms - st.viewA) / Math.max(1, st.viewB - st.viewA) * st.w; }
     function msOf(x) { return st.viewA + (x / Math.max(1, st.w)) * (st.viewB - st.viewA); }
-    function xOfOv(ms) {
-      var b = st.model ? st.model.bounds : { minMs: 0, maxMs: 1 };
-      return (ms - b.minMs) / Math.max(1, b.maxMs - b.minMs) * st.w;
-    }
-    function msOfOv(x) {
-      var b = st.model ? st.model.bounds : { minMs: 0, maxMs: 1 };
-      return b.minMs + (x / Math.max(1, st.w)) * (b.maxMs - b.minMs);
-    }
 
     function bands() {
       var h = heights();
@@ -106,7 +98,6 @@ window.DV = window.DV || {};
        cursor. During playback the cursor moves every frame while none of those
        change, so without this guard every frame re-walked the whole tile list. */
     var bucketKey = null;
-    var spark = { key: null, acc: null, max: 0, n: 0 };   // overview sparkline cache
 
     function rebucket() {
       var m = st.model;
@@ -118,13 +109,14 @@ window.DV = window.DV || {};
       var n = Math.max(1, Math.floor(st.w / bucketW));
       bucketMs = Math.max(1, (st.viewB - st.viewA) / n);
       var arr = new Float64Array(n);
-      var tiles = m.tiles;
+      var tiles = m.tiles, times = m.timelineTimes;
       // Bucketed on tileMs -- the corrected render time. Using capture time here
       // would slide the whole histogram right by the render lag.
       var lo = lowerBoundTiles(tiles, st.viewA);
-      for (var i = lo; i < tiles.length; i++) {
-        var t = tiles[i];
-        if (t.tileMs > st.viewB) break;
+      if (times) {
+        for (var i = 0; i < n; i++) arr[i] = timeBound(times, st.viewA + (i + 1) * bucketMs) - timeBound(times, st.viewA + i * bucketMs);
+      } else for (i = lo; i < tiles.length; i++) {
+        var t = tiles[i]; if (t.tileMs > st.viewB) break;
         var b = Math.floor((t.tileMs - st.viewA) / bucketMs);
         if (b >= 0 && b < n) arr[b]++;
       }
@@ -141,6 +133,11 @@ window.DV = window.DV || {};
     }
 
     function lowerBoundTiles(arr, ms) { return M.lowerBound(arr, ms, "tileMs"); }
+    function timeBound(times, ms) {
+      var lo = 0, hi = times.length;
+      while (lo < hi) { var mid = (lo + hi) >> 1; if (times[mid] < ms) lo = mid + 1; else hi = mid; }
+      return lo;
+    }
 
     /* -------------------------------------------------------------- drawing */
 
@@ -166,54 +163,40 @@ window.DV = window.DV || {};
       drawOverview(b.ov);
       drawTiles(b.tiles);
       drawPlayers(b.players);
+      drawWindow(b);
       drawCursor(b);
     }
 
-    /* --- overview: whole file, window highlighted ---------------------- */
+    /* Selection rail uses exactly the same axis as both main bands. */
     function drawOverview(band) {
       var m = st.model;
       ctx.fillStyle = pal.inset;
       ctx.fillRect(0, band.y, st.w, band.h);
       if (!m) return;
 
-      hatchGaps(band, xOfOv, m.bounds.minMs, m.bounds.maxMs);
+      hatchGaps(band, xOf, st.viewA, st.viewB);
 
-      /* A coarse activity sparkline so the overview shows where the data is.
-         Cached on (model, width): it covers the whole file and is therefore
-         identical on every frame, so recomputing it during playback was ~9,200
-         iterations a frame producing a pixel-identical 16px strip. */
-      var sparkKey = m.stamp + "|" + st.w;
-      if (sparkKey !== spark.key) {
-        var n = Math.max(1, Math.floor(st.w / 2));
-        var span = Math.max(1, m.bounds.maxMs - m.bounds.minMs);
-        var a = new Float64Array(n), max = 0;
-        for (var i = 0; i < m.tiles.length; i++) {
-          var k = Math.floor((m.tiles[i].tileMs - m.bounds.minMs) / span * n);
-          if (k >= 0 && k < n) a[k]++;
-        }
-        for (i = 0; i < n; i++) if (a[i] > max) max = a[i];
-        spark = { key: sparkKey, acc: a, max: max, n: n };
-      }
-      if (spark.max > 0) {
+      // Reuse the main histogram so the rail stays aligned during pan and zoom.
+      if (buckets && buckets.max > 0) {
         ctx.fillStyle = pal.tiles;
         ctx.globalAlpha = 0.55;
-        for (var j = 0; j < spark.n; j++) {
-          if (!spark.acc[j]) continue;
-          var hh = Math.max(1, spark.acc[j] / spark.max * (band.h - 2));
-          ctx.fillRect(j * 2, band.y + band.h - hh - 1, 2, hh);
+        for (var j = 0; j < buckets.n; j++) {
+          if (!buckets.arr[j]) continue;
+          var hh = Math.max(1, buckets.arr[j] / buckets.max * (band.h - 2));
+          ctx.fillRect(j * bucketW, band.y + band.h - hh - 1, bucketW, hh);
         }
         ctx.globalAlpha = 1;
       }
 
       // Selected window: dim what is outside it rather than tinting what is in,
       // so the sparkline colour inside stays true.
-      var xa = Math.max(0, xOfOv(st.t0)), xb = Math.min(st.w, xOfOv(st.t1));
+      var xa = Math.max(0, Math.min(st.w, xOf(st.t0))), xb = Math.max(0, Math.min(st.w, xOf(st.t1)));
       ctx.fillStyle = pal.surface;
       ctx.globalAlpha = 0.66;
       ctx.fillRect(0, band.y, xa, band.h);
       ctx.fillRect(xb, band.y, st.w - xb, band.h);
       ctx.globalAlpha = 1;
-      ctx.strokeStyle = pal.players;
+      ctx.strokeStyle = pal.good;
       ctx.lineWidth = 1;
       ctx.strokeRect(Math.round(xa) + 0.5, band.y + 0.5, Math.max(1, Math.round(xb - xa) - 1), band.h - 1);
     }
@@ -436,12 +419,34 @@ window.DV = window.DV || {};
       ctx.strokeStyle = pal.text1;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(rx, b.tiles.y); ctx.lineTo(rx, b.players.y + b.players.h);
+      ctx.moveTo(rx, b.ov.y); ctx.lineTo(rx, b.players.y + b.players.h);
       ctx.stroke();
       ctx.fillStyle = pal.text1;
       ctx.beginPath();
-      ctx.moveTo(rx, b.tiles.y); ctx.lineTo(rx - 4, b.tiles.y - 5); ctx.lineTo(rx + 4, b.tiles.y - 5);
+      ctx.moveTo(rx, b.ov.y + 5); ctx.lineTo(rx - 4, b.ov.y); ctx.lineTo(rx + 4, b.ov.y);
       ctx.closePath(); ctx.fill();
+    }
+
+    function handleX(ms) { return Math.max(5, Math.min(st.w - 5, xOf(ms))); }
+
+    function drawWindow(b) {
+      if (!st.model) return;
+      var top = b.tiles.y, bottom = b.players.y + b.players.h;
+      var a = Math.max(0, Math.min(st.w, xOf(st.t0))), c = Math.max(0, Math.min(st.w, xOf(st.t1)));
+      ctx.fillStyle = pal.inset; ctx.globalAlpha = 0.48;
+      ctx.fillRect(0, top, a, bottom - top); ctx.fillRect(c, top, st.w - c, bottom - top);
+      ctx.globalAlpha = 1;
+      [st.t0, st.t1].forEach(function (ms) {
+        var x = xOf(ms);
+        if (x < 0 || x > st.w) return;
+        ctx.strokeStyle = pal.good; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke();
+        var grip = handleX(ms);
+        ctx.fillStyle = pal.good; ctx.fillRect(grip - 5, b.ov.y, 10, b.ov.h);
+        ctx.strokeStyle = pal.surface;
+        ctx.beginPath(); ctx.moveTo(grip - 1.5, b.ov.y + 3); ctx.lineTo(grip - 1.5, b.ov.y + b.ov.h - 3);
+        ctx.moveTo(grip + 1.5, b.ov.y + 3); ctx.lineTo(grip + 1.5, b.ov.y + b.ov.h - 3); ctx.stroke();
+      });
     }
 
     function lastCoverageEnd(m, ms) {
@@ -454,38 +459,52 @@ window.DV = window.DV || {};
 
     /* ---------------------------------------------------------- interaction */
 
-    var mode = null, ptrs = new Map(), pinchStart = null;
+    var mode = null, ptrs = new Map(), pinchStart = null, drag = null;
 
     function localX(ev) { return ev.clientX - canvas.getBoundingClientRect().left; }
     function localY(ev) { return ev.clientY - canvas.getBoundingClientRect().top; }
 
+    function edgeAt(x, y, touch) {
+      if (!st.model || y > bands().ov.h + H_GUTTER) return null;
+      var tolerance = touch ? 16 : 10, edge = null, distance = Infinity;
+      [["start", st.t0], ["end", st.t1]].forEach(function (pair) {
+        var raw = xOf(pair[1]), d = Math.abs(x - handleX(pair[1]));
+        if (raw >= 0 && raw <= st.w && d <= tolerance && d < distance) { edge = pair[0]; distance = d; }
+      });
+      return edge;
+    }
+
+    function interact(kind) { if (opts.onInteraction) opts.onInteraction(kind); }
+
+    function changeView(a, b) {
+      st.viewA = a; st.viewB = b; invalidate();
+      if (opts.onViewChange) opts.onViewChange(a, b);
+    }
+
     canvas.addEventListener("pointerdown", function (ev) {
+      if (!st.model || (ev.pointerType !== "touch" && ev.button !== 0 && ev.button !== 1)) return;
+      ev.preventDefault(); resize();
+      if (opts.onHover) opts.onHover(null);
       canvas.setPointerCapture(ev.pointerId);
-      ptrs.set(ev.pointerId, { x: localX(ev) });
-      if (ptrs.size === 2) {
+      var x = localX(ev), y = localY(ev);
+      ptrs.set(ev.pointerId, { x: x, y: y });
+      if (ptrs.size === 2 && ev.pointerType === "touch") {
         var xs = Array.from(ptrs.values()).map(function (p) { return p.x; });
         pinchStart = { d: Math.abs(xs[0] - xs[1]), a: st.viewA, b: st.viewB,
                        mid: msOf((xs[0] + xs[1]) / 2) };
         mode = "pinch";
+        interact("view");
         return;
       }
-      var y = localY(ev), b = bands();
-      if (y <= b.ov.y + b.ov.h) {
-        // Overview: jump the window to where you tapped, keeping its length.
-        mode = "window";
-        moveWindowTo(msOfOv(localX(ev)));
-      } else if (ev.shiftKey) {
-        mode = "select";
-        st.selAnchor = msOf(localX(ev));
-      } else {
-        mode = "scrub";
-        setCursor(msOf(localX(ev)));
-      }
+      drag = {id: ev.pointerId, x: x, y: y, a: st.viewA, b: st.viewB, t0: st.t0, t1: st.t1, moved: false};
+      mode = ev.button === 1 ? "pan" : edgeAt(x, y, ev.pointerType === "touch") || "click";
+      canvas.style.cursor = mode === "pan" ? "grabbing" : mode === "click" ? "crosshair" : "ew-resize";
+      if (mode !== "click") interact(mode === "pan" ? "view" : "window");
     });
 
     canvas.addEventListener("pointermove", function (ev) {
       var x = localX(ev);
-      if (ptrs.has(ev.pointerId)) ptrs.set(ev.pointerId, { x: x });
+      if (ptrs.has(ev.pointerId)) ptrs.set(ev.pointerId, { x: x, y: localY(ev) });
 
       if (mode === "pinch" && ptrs.size === 2 && pinchStart) {
         var xs = Array.from(ptrs.values()).map(function (p) { return p.x; });
@@ -497,25 +516,40 @@ window.DV = window.DV || {};
         }
         return;
       }
-      if (mode === "scrub") { setCursor(msOf(x)); return; }
-      if (mode === "window") { moveWindowTo(msOfOv(x)); return; }
-      if (mode === "select") {
-        var a = Math.min(st.selAnchor, msOf(x)), c = Math.max(st.selAnchor, msOf(x));
-        if (c - a > 1000 && opts.onWindow) opts.onWindow(a, c);
+      if (drag && drag.id === ev.pointerId && ptrs.has(ev.pointerId)) {
+        var dx = x - drag.x;
+        if (Math.hypot(dx, localY(ev) - drag.y) > 4) drag.moved = true;
+        var delta = dx / Math.max(1, st.w) * (drag.b - drag.a);
+        if (mode === "pan") changeView(drag.a - delta, drag.b - delta);
+        else if (mode === "start" || mode === "end") {
+          var bounds = st.model.bounds;
+          var a = mode === "start" ? Math.max(bounds.minMs, Math.min(drag.t1 - 1000, drag.t0 + delta)) : drag.t0;
+          var b = mode === "end" ? Math.min(bounds.maxMs, Math.max(drag.t0 + 1000, drag.t1 + delta)) : drag.t1;
+          if (opts.onWindow) opts.onWindow(a, b);
+        }
         return;
       }
+      if (mode) return;
       // Hover readout when nothing is being dragged.
+      canvas.style.cursor = edgeAt(x, localY(ev), ev.pointerType === "touch") ? "ew-resize" : "crosshair";
       st.hoverX = x;
       if (opts.onHover) opts.onHover(msOf(x), ev.clientX, ev.clientY, localY(ev) > bands().tiles.y);
     });
 
     function release(ev) {
+      if (mode === "click" && drag && drag.id === ev.pointerId && !drag.moved && ev.type === "pointerup" &&
+          Math.hypot(localX(ev) - drag.x, localY(ev) - drag.y) <= 4) {
+        interact("cursor"); setCursor(msOf(localX(ev)));
+      }
       ptrs.delete(ev.pointerId);
       if (ptrs.size < 2) pinchStart = null;
-      if (!ptrs.size) mode = null;
+      if (!ptrs.size) { mode = null; drag = null; canvas.style.cursor = "crosshair"; }
+      else if (mode === "pinch") mode = "ignore";
     }
     canvas.addEventListener("pointerup", release);
     canvas.addEventListener("pointercancel", release);
+    canvas.addEventListener("lostpointercapture", release);
+    canvas.addEventListener("auxclick", function (ev) { if (ev.button === 1) ev.preventDefault(); });
     canvas.addEventListener("pointerleave", function () {
       st.hoverX = null;
       if (opts.onHover) opts.onHover(null);
@@ -523,6 +557,8 @@ window.DV = window.DV || {};
 
     canvas.addEventListener("wheel", function (ev) {
       ev.preventDefault();
+      if (!st.model || mode) return;
+      interact("view");
       var at = msOf(localX(ev));
       var f = Math.pow(1.0018, ev.deltaY * (ev.deltaMode === 1 ? 16 : 1));
       zoomTo(at, (st.viewB - st.viewA) * f);
@@ -532,21 +568,14 @@ window.DV = window.DV || {};
 
     function setCursor(ms) { if (opts.onCursor) opts.onCursor(ms); }
 
-    function moveWindowTo(centreMs) {
-      var len = st.t1 - st.t0;
-      if (opts.onWindow) opts.onWindow(centreMs - len / 2, centreMs + len / 2);
-    }
-
     function zoomTo(anchorMs, span) {
       var m = st.model;
       var minSpan = 2000;
       var maxSpan = m ? Math.max(minSpan, (m.bounds.maxMs - m.bounds.minMs) * 1.2) : 1e12;
       span = Math.max(minSpan, Math.min(maxSpan, span));
       var frac = (anchorMs - st.viewA) / Math.max(1, st.viewB - st.viewA);
-      st.viewA = anchorMs - frac * span;
-      st.viewB = st.viewA + span;
-      invalidate();
-      if (opts.onViewChange) opts.onViewChange(st.viewA, st.viewB);
+      var a = anchorMs - frac * span;
+      changeView(a, a + span);
     }
 
     /* ------------------------------------------------------------- summary */
@@ -558,7 +587,8 @@ window.DV = window.DV || {};
       var half = Math.max(bucketMs, 1) / 2;
       var n = 0, from = ms - half, to = ms + half;
       var i = lowerBoundTiles(m.tiles, from);
-      for (; i < m.tiles.length; i++) { if (m.tiles[i].tileMs > to) break; n++; }
+      if (m.timelineTimes) n = timeBound(m.timelineTimes,to + .001) - timeBound(m.timelineTimes,from);
+      else for (; i < m.tiles.length; i++) { if (m.tiles[i].tileMs > to) break; n++; }
       var snap = snapshotAt(m, ms);
       /* Asked of the WHOLE bucket, not of the instant under the pointer. The bar
          counts a bucket's worth of tiles, so answering "was anything recorded?"
@@ -614,7 +644,15 @@ window.DV = window.DV || {};
   /* The snapshot in force at a moment. players.csv holds its value until the
      next row, so "the value at t" is the last row at or before t -- never an
      interpolation between neighbours. */
-  function snapshotAt(m, ms) { return M.atOrBefore(m.snapshots, ms); }
+  /* The roster in force at ms, or null where there is none to be had. A sample
+     holds until the next one, but only for as long as we were watching -- past
+     that the model marks it expired (see validUntilMs) and every reader of this
+     gets "unknown" rather than a roster from the far side of an outage. The one
+     implementation, because every panel and the attribution both ask it. */
+  function snapshotAt(m, ms) {
+    var s = M.atOrBefore(m.snapshots, ms);
+    return s && ms < s.validUntilMs ? s : null;
+  }
 
   /* ==========================================================================
      Transport: the playback clock.
@@ -641,6 +679,7 @@ window.DV = window.DV || {};
       speedIdx: SPEEDS.indexOf(60),
       loop: true,
       follow: true,          // live mode: keep the cursor pinned to the newest data
+      windowFollow: true,    // independent: manual window edits release this only
       last: 0, raf: 0
     };
 
@@ -720,21 +759,22 @@ window.DV = window.DV || {};
         if (m && isFinite(m.bounds.minMs)) {
           if (!st.t1 || st.t1 <= 1) { st.t0 = m.bounds.minMs; st.t1 = m.bounds.maxMs; st.cursor = m.bounds.maxMs; }
           else {
-            st.t1 = Math.max(st.t1, st.follow ? m.bounds.maxMs : st.t1);
-            if (st.follow) st.cursor = st.t1;
+            if (st.windowFollow) st.t1 = Math.max(st.t1,m.bounds.maxMs);
+            if (st.follow) st.cursor = m.bounds.maxMs;
           }
         }
         emit();
       },
       window: function () { return { t0: st.t0, t1: st.t1 }; },
-      setWindow: function (t0, t1, keepCursor) {
+      setWindow: function (t0, t1, keepCursor, preserveWindowFollow) {
+        if (!preserveWindowFollow) st.windowFollow = false;
         var m = st.model;
         var lo = m && isFinite(m.bounds.minMs) ? m.bounds.minMs : t0;
         var hi = m && isFinite(m.bounds.maxMs) ? m.bounds.maxMs : t1;
         if (t1 - t0 < 1000) t1 = t0 + 1000;
         st.t0 = Math.max(lo - 1000, Math.min(t0, hi));
         st.t1 = Math.min(hi + 1000, Math.max(t1, st.t0 + 1000));
-        if (!keepCursor || st.cursor < st.t0 || st.cursor > st.t1) {
+        if (!keepCursor) {
           st.cursor = Math.max(st.t0, Math.min(st.t1, st.cursor));
         }
         emit();
@@ -746,8 +786,9 @@ window.DV = window.DV || {};
          left the Live button lit while the cursor sat frozen wherever it stopped,
          and every new row after that arrived off-screen. */
       setCursor: function (ms) {
-        st.cursor = Math.max(st.t0, Math.min(st.t1, ms));
-        st.follow = ms >= st.t1 - LIVE_EDGE_EPS;
+        var bounds = st.model && st.model.bounds;
+        st.cursor = bounds ? Math.max(bounds.minMs, Math.min(bounds.maxMs,ms)) : ms;
+        st.follow = bounds ? ms >= bounds.maxMs - LIVE_EDGE_EPS : false;
         emit();
       },
       play: function () { if (!st.playing) { st.playing = true; start(); emit(); } },
@@ -767,10 +808,12 @@ window.DV = window.DV || {};
       step: step,
       toStart: function () { st.cursor = st.t0; st.follow = false; emit(); },
       // "Go to the end" and "follow the end" are the same intent.
-      toEnd: function () { st.cursor = st.t1; st.follow = true; emit(); },
+      toEnd: function () { st.cursor = st.t1; st.follow = !!st.model && st.t1 >= st.model.bounds.maxMs - LIVE_EDGE_EPS; emit(); },
       setLoop: function (v) { st.loop = !!v; emit(); },
       get loop() { return st.loop; },
-      setFollow: function (v) { st.follow = !!v; if (v && st.model) { st.t1 = st.model.bounds.maxMs; st.cursor = st.t1; } emit(); },
+      setFollow: function (v) { st.follow = !!v; if (v && st.model) { if (st.windowFollow) st.t1 = st.model.bounds.maxMs; st.cursor = st.model.bounds.maxMs; } emit(); },
+      setWindowFollow: function (v) { st.windowFollow = !!v; },
+      get windowFollow() { return st.windowFollow; },
       get follow() { return st.follow; },
       get speedIdx() { return st.speedIdx; }
     };

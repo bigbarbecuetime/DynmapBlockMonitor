@@ -1,0 +1,53 @@
+# The jumps. Each one is a mechanism the viewer claims to be able to tell
+# apart, so each is scripted at a distance and a pace that makes the claim
+# checkable rather than plausible.
+#
+#   pearl    ~40 blocks, instant. Inside the disc, so the position estimate
+#            probably cannot even see it -- the honest result may be "no
+#            crossing detected", and the scorer will say so.
+#   command  8,000 blocks, instant. Nothing on foot explains it.
+#   nether   the same trip a player would make through a portal: overworld to
+#            nether at 1/8 the coordinates, a walk there, and back out far away.
+#            This is the case the 8:1 arithmetic exists for, and the only way to
+#            know whether it fires on real data is to make a real one happen.
+durationSec: 1200
+warmupSec: 90
+
+actors:
+  delta:
+    name: Delta
+    joinSec: 0
+    leaveSec: 1200
+    startX: 1000
+    startZ: 1000
+    legs:
+      - {type: walk, x: 1200, z: 1000, speed: 4.3}
+      # A pearl: short and instant.
+      - {type: teleport, x: 1240, z: 1000}
+      - {type: walk, x: 1400, z: 1000, speed: 4.3}
+      # Into the nether at 1/8 coordinates, as a portal would put them.
+      - {type: nether, x: 175, z: 125}
+      - {type: walk, x: 275, z: 125, speed: 4.3}
+      - {type: stand, sec: 60}
+      # Out again 800 overworld blocks away -- the classic highway trip.
+      - {type: teleport, x: 2200, z: 1000, world: world}
+      - {type: walk, x: 2400, z: 1000, speed: 4.3}
+      - {type: stand, sec: 60}
+
+  echo:
+    # A second player doing nothing dramatic, so the crossing detector has to
+    # tell a real jump from an ordinary walk happening at the same time.
+    name: Echo
+    joinSec: 60
+    leaveSec: 1200
+    startX: -1500
+    startZ: 500
+    legs:
+      - {type: walk, x: -1100, z: 500, speed: 4.3}
+      - {type: mine, sec: 120, period: 4}
+      - {type: walk, x: -1100, z: 900, speed: 4.3}
+      - {type: stand, sec: 120}
+      # An 8,000 block command teleport: unmistakable, and it must not be
+      # mistaken for a nether trip -- the implied nether pace would be absurd.
+      - {type: teleport, x: 6000, z: 900}
+      - {type: walk, x: 6200, z: 900, speed: 4.3}

@@ -30,6 +30,9 @@ import os
 import signal
 import socket
 import struct
+import threading
+import queue
+import hashlib
 import time
 import zlib
 import urllib.request
@@ -76,11 +79,20 @@ PLAYERS_LOG = OUT / "players.csv"
 CHUNKS_LOG  = OUT / "chunks.csv"
 WORLD_LOG   = OUT / "world.csv"
 CHANGES_LOG = OUT / "changes.csv"
+BLOCK_CHANGES_LOG = OUT / "block_changes.csv"
+COLLECTION_LOG = OUT / "collection.csv"
+FEED_POLLS_LOG = OUT / "feed_polls.csv"
+FEED_POLL_FIELDS = ["time", "cursor", "server_ts", "updates", "tiles", "duration_ms", "error"]
 CHUNKS_DIR  = OUT / "chunks"
-# One averaged copy of each tile we have seen, so the next render can be diffed
-# against it. Bounded by the number of distinct tiles, not by time: 256 bytes a
-# tile, so even 30k tiles is under 8MB.
-TILE_CACHE  = OUT / "tilecache"
+IMAGES_LOG = OUT / "image_observations.csv"
+IMAGE_FIELDS = ["time", "tile_ts", "tile", "file", "sha256", "bytes"]
+IMAGE_METADATA_LOG = OUT / "image_metadata.csv"
+IMAGE_METADATA_FIELDS = ["time", "tile_ts", "tile", "sha256", "http_etag", "http_last_modified", "http_content_length"]
+# One baseline per distinct tile. The legacy averaged copy is 256 bytes for a
+# 128px tile; the new compressed RGBA copy preserves texture changes and costs
+# more disk (median 4.9KB in the local QA captures). Baselines grow with distinct
+# tiles, not elapsed time. Only one image comparison is decoded at a time.
+TILE_CACHE  = Path(_env("TILE_CACHE_DIR", str(OUT / "tilecache")))
 
 # chunks.csv columns. tile_time/tile_ts/tile are populated only for tile-change rows;
 # event/error rows carry just "time" (when we observed them) and their own column.
@@ -120,6 +132,15 @@ WORLD_FIELDS = ["time", "servertime", "storm", "thunder", "dyncount", "confighas
 # chunkloader is holding the area up; both are worth knowing, and which one it is
 # is decided downstream from whether anyone was online, not here.
 CHANGES_FIELDS = ["time", "tile_ts", "tile", "kind", "cells", "comps", "biggest", "was", "now"]
+BLOCK_CHANGE_FIELDS = ["time", "tile_ts", "tile", "kind", "x", "z", "changed_pixels", "mean_delta",
+                       "baseline_time", "image_time", "before_hash", "after_hash"]
+COLLECTION_FIELDS = ["time", "source", "reason", "tile", "tile_ts"]
+FEED_EVENTS_LOG = OUT / "feed_events.csv"
+FEED_EVENT_FIELDS = ["time", "source_time", "type", "account"]
+POSITIONS_LOG = OUT / "positions.csv"
+POSITION_FIELDS = ["time", "account", "world", "x", "y", "z"]
+_csv_lock = threading.RLock()
+_diff_geometry_ok = False
 
 # ---- clock alignment ------------------------------------------------------
 #
@@ -166,7 +187,7 @@ def measure_clock_offset(feed_url, samples=3):
             served = None
             try:
                 ts = json.loads(body.decode("utf-8")).get("timestamp")
-                if isinstance(ts, (int, float)):
+                if plausible_epoch(ts):
                     served = ts / 1000.0
             except Exception:
                 pass
@@ -179,7 +200,37 @@ def measure_clock_offset(feed_url, samples=3):
     if not seen:
         return None
     seen.sort()
-    return seen[len(seen) // 2]
+    offset = seen[len(seen) // 2]
+    # A measurement, not an article of faith. See plausible_epoch: a freshly
+    # started Dynmap answers with timestamp 0, and believing it re-dates the
+    # whole log to 1970.
+    if abs(offset) > MAX_CLOCK_OFFSET:
+        log(f"clock sync: server clock reads {offset:+.0f}s off this host, which is not a clock "
+            f"difference -- ignoring it and using this host's clock")
+        return None
+    return offset
+
+
+# A server's clock can be minutes out, or an hour if somebody has the timezone
+# wrong in a container. It cannot be years out, and a reading that says so is a
+# reading of something that is not a clock.
+MAX_CLOCK_OFFSET = float(_env("MAX_CLOCK_OFFSET", "43200"))     # 12 hours
+
+
+def plausible_epoch(ts):
+    """Is this Dynmap 'timestamp' actually an epoch in milliseconds?
+
+    IT IS NOT ALWAYS. A Dynmap that has just started, before it has processed
+    any update, answers /up/world/<world>/0 with "timestamp":0 -- and the
+    tracker used to take that at face value, measure a fifty-six year clock
+    offset, and stamp every row it wrote 1970-01-01. That is not a hypothetical:
+    it is what happens when the tracker and the server are brought up together,
+    which is precisely what docker compose does.
+
+    2001-09-09 is the floor because that is when epoch milliseconds passed
+    1e12; anything below it is a counter, a tick count, or a zero.
+    """
+    return isinstance(ts, (int, float)) and 1e12 <= ts <= 4e12
 
 
 def note_server_time(served):
@@ -203,6 +254,12 @@ def note_server_time(served):
     ordered = sorted(_offset_samples)
     drift = ordered[len(ordered) // 2]
     if abs(drift) < CLOCK_REANCHOR:
+        return None
+    if abs(drift) > MAX_CLOCK_OFFSET:
+        # Ten samples agreeing on something impossible is ten readings of the
+        # wrong field, not a clock that moved. Say so once and keep the anchor.
+        log(f"clock: ignoring an implausible {drift:+.0f}s drift reading")
+        _offset_samples.clear()
         return None
     _clock_offset += drift
     _offset_samples.clear()
@@ -228,12 +285,13 @@ def log(msg):
 def append_csv(path, fieldnames, row):
     # CSV (not JSONL) so the logs can be opened straight in Excel/Sheets and sorted
     # there. newline="" is required by the csv module to avoid extra blank rows.
-    is_new = not path.exists() or path.stat().st_size == 0
-    with path.open("a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        if is_new:
-            writer.writeheader()
-        writer.writerow(row)
+    with _csv_lock:
+        is_new = not path.exists() or path.stat().st_size == 0
+        with path.open("a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            if is_new:
+                writer.writeheader()
+            writer.writerow(row)
 
 def append_chunk(row):
     append_csv(CHUNKS_LOG, CHUNK_FIELDS, row)
@@ -297,23 +355,29 @@ def fetch_json(url):
     # very clock tile_ts is stamped against. Use that in preference to anything
     # local, and to the Date header, which only has whole-second resolution.
     served = body.get("timestamp")
-    drift = note_server_time(served / 1000.0 if isinstance(served, (int, float)) else None)
+    # Same guard as the initial sync: a zero or a tick counter here would walk
+    # the whole log's clock away one re-anchor at a time.
+    drift = note_server_time(served / 1000.0 if plausible_epoch(served) else None)
     if drift is not None:
         log(f"clock drifted {drift:+.1f}s against the server; re-anchored")
         append_chunk({"time": now(), "event": f"clock re-anchored {drift:+.1f}s"})
     return body
 
-def save_chunk_image(url, name, tile_ts):
+def save_chunk_image(url, name, tile_ts, data=None):
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "dynmap-tracker"})
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            data = r.read()
+        if data is None:
+            req = urllib.request.Request(url, headers={"User-Agent": "dynmap-tracker"})
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                data = r.read()
     except Exception as e:
         log(f"image fetch failed {name}: {e}")
         return
     CHUNKS_DIR.mkdir(parents=True, exist_ok=True)
     prefix = tile_ts if tile_ts is not None else int(time.time())
-    (CHUNKS_DIR / f"{prefix}_{name.replace('/', '_')}").write_bytes(data)
+    file = f"{prefix}_{name.replace('/', '_')}"
+    (CHUNKS_DIR / file).write_bytes(data)
+    append_csv(IMAGES_LOG, IMAGE_FIELDS, {"time": now(), "tile_ts": tile_ts,
+        "tile": url, "file": file, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
 
 # ---- what actually changed in a tile ---------------------------------------
 #
@@ -342,7 +406,7 @@ def save_chunk_image(url, name, tile_ts):
 # in the log so that can happen without re-collecting.
 BLOCK_PX = 16   # flat2 renders 16 px per block; 128px tile = 8x8 block cells
 
-def _png_cells(data):
+def _png_cells(data, full_pixels=False):
     """Decode a PNG into an 8x8 grid of averaged block-cell colours.
 
     Returns None for anything we cannot read (JPEG maps, truncated fetches).
@@ -358,6 +422,8 @@ def _png_cells(data):
         chunk = data[pos + 8:pos + 8 + ln]
         if typ == b"IHDR":
             w, h, bd, ct = int.from_bytes(chunk[0:4], "big"), int.from_bytes(chunk[4:8], "big"), chunk[8], chunk[9]
+            if len(chunk) != 13 or chunk[12] != 0:
+                return None  # interlaced images need a different decoder
         elif typ == b"IDAT":
             idat.append(chunk)
         elif typ == b"PLTE":
@@ -367,7 +433,7 @@ def _png_cells(data):
         elif typ == b"IEND":
             break
         pos += 12 + ln
-    if not idat or not w or bd != 8:
+    if not idat or not w or not h or bd != 8 or w != h or w % BLOCK_PX or w > 1024:
         return None
     try:
         raw = zlib.decompress(b"".join(idat))
@@ -385,6 +451,8 @@ def _png_cells(data):
     p = 0
     for y in range(h):
         f = raw[p]; p += 1
+        if f not in (0, 1, 2, 3, 4):
+            return None
         line = bytearray(raw[p:p + stride]); p += stride
         if f == 1:
             for i in range(bpp, stride): line[i] = (line[i] + line[i - bpp]) & 255
@@ -405,6 +473,22 @@ def _png_cells(data):
         out[y * stride:(y + 1) * stride] = line
         prev = line
     n = max(1, w // BLOCK_PX)
+    if full_pixels:
+        rgba = bytearray(w * h * 4)
+        for i in range(w * h):
+            o, d = i * ch, i * 4
+            if ct == 3:
+                idx = out[o]
+                if not plte or idx * 3 + 2 >= len(plte):
+                    return None
+                rgba[d:d + 3] = plte[idx * 3:idx * 3 + 3]
+                rgba[d + 3] = trns[idx] if trns and idx < len(trns) else 255
+            else:
+                rgba[d] = out[o]
+                rgba[d + 1] = out[o + 1] if ch >= 3 else out[o]
+                rgba[d + 2] = out[o + 2] if ch >= 3 else out[o]
+                rgba[d + 3] = out[o + ch - 1] if ch in (2, 4) else 255
+        return w, bytes(rgba)
     cells = []
     for cy in range(n):
         for cx in range(n):
@@ -446,20 +530,102 @@ def _components(changed, n):
         biggest = max(biggest, size)
     return comps, biggest
 
-def diff_tile(url, name, tile_ts):
+def pixel_changes(before, after, width):
+    """Visible per-pixel differences aggregated to individual block cells.
+
+    Texture rearrangements can have identical cell means. Comparing pixels
+    before aggregation preserves that evidence. This locates visible surface
+    changes, not block IDs or causes. Research: docs/research/2026-10-15-tracking.md.
+    """
+    n = width // BLOCK_PX
+    result = []
+    for cy in range(n):
+        for cx in range(n):
+            changed, total = 0, 0
+            for py in range(cy * BLOCK_PX, (cy + 1) * BLOCK_PX):
+                for px in range(cx * BLOCK_PX, (cx + 1) * BLOCK_PX):
+                    i = (py * width + px) * 4
+                    # Invisible RGB values are not a visible surface change.
+                    delta = 0 if before[i + 3] == after[i + 3] == 0 else sum(abs(before[i + c] - after[i + c]) for c in range(3))
+                    delta = max(delta, abs(before[i + 3] - after[i + 3]) * 3)
+                    total += delta
+                    if delta > 36:
+                        changed += 1
+            mean = total / (BLOCK_PX * BLOCK_PX * 3)
+            if changed >= BLOCK_PX * BLOCK_PX * 0.1 or mean > 12:
+                result.append((cx, cy, changed, round(mean, 2)))
+    return result
+
+
+def missing_stored_tile(headers, pixels):
+    """Recognize Dynmap's unavailable-storage response, not transparency alone.
+
+    Source/limits: docs/research/2026-10-20-missing-tile-baselines.md.
+    A null storage read can mean deletion, read failure, or lock timeout.
+    """
+    if not headers or not pixels:
+        return False
+    etag = headers.get("ETag", "").strip()
+    if etag.startswith("W/"):
+        etag = etag[2:]
+    return (etag == '"305419896"' and not headers.get("Last-Modified")
+            and pixels[0] == 128 and not any(pixels[1][3::4]))
+
+
+def diff_tile(url, name, tile_ts, data=None, response_headers=None):
     """Fetch a tile, compare against the copy we hold, and log what moved."""
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "dynmap-tracker"})
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            data = r.read()
-    except Exception:
+        if data is None:
+            req = urllib.request.Request(url, headers={"User-Agent": "dynmap-tracker"})
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                data = r.read()
+                response_headers = getattr(r, "headers", None)
+                record_image_metadata(r, data, url, tile_ts)
+    except Exception as e:
+        append_csv(COLLECTION_LOG, COLLECTION_FIELDS, {"time": now(), "source": "image", "reason": error_reason(e), "tile": url, "tile_ts": tile_ts})
+        return
+    cur = _png_cells(data)
+    if cur is None:
+        append_csv(COLLECTION_LOG, COLLECTION_FIELDS, {"time": now(), "source": "image", "reason": "unsupported-or-invalid-png", "tile": url, "tile_ts": tile_ts})
+        return
+    n, cells = cur
+    pixels = _png_cells(data, full_pixels=True)
+    if missing_stored_tile(response_headers, pixels):
+        append_csv(COLLECTION_LOG, COLLECTION_FIELDS, {"time": now(), "source": "image", "reason": "missing-stored-tile", "tile": url, "tile_ts": tile_ts})
+        # Preserve the previous observed baseline/time across unavailable images.
+        # Raw feed, headers and optional body archive retain deletion ambiguity.
         return
     TILE_CACHE.mkdir(parents=True, exist_ok=True)
     cache = TILE_CACHE / (name.replace("/", "_") + ".bin")
-    cur = _png_cells(data)
-    if cur is None:
-        return
-    n, cells = cur
+    if pixels:
+        width, rgba = pixels
+        pixel_cache = cache.with_suffix(".rgba.z")
+        stamp_cache = cache.with_suffix(".stamp")
+        observed = now()
+        try:
+            previous = zlib.decompress(pixel_cache.read_bytes()) if pixel_cache.exists() else None
+            baseline_time = stamp_cache.read_text() if stamp_cache.exists() else ""
+        except (OSError, zlib.error):
+            previous, baseline_time = None, ""
+        if previous is not None and len(previous) == len(rgba):
+            import re
+            match = re.search(r"/(-?\d+)_(-?\d+)\.png$", name)
+            if match:
+                tx, ty = map(int, match.groups())
+                before_hash = hashlib.sha256(previous).hexdigest()
+                after_hash = hashlib.sha256(rgba).hexdigest()
+                for cx, cy, changed, delta in pixel_changes(previous, rgba, width):
+                    append_csv(BLOCK_CHANGES_LOG, BLOCK_CHANGE_FIELDS, {
+                        "time": observed, "tile_ts": tile_ts, "tile": url, "kind": "surface-change",
+                        "x": tx * n + cx, "z": -(ty + 1) * n + cy,
+                        "changed_pixels": changed, "mean_delta": delta,
+                        "baseline_time": baseline_time, "image_time": observed,
+                        "before_hash": before_hash, "after_hash": after_hash})
+        # A compressed RGBA baseline retains texture information while staying
+        # much smaller than uncompressed screenshots. Legacy .bin summaries are
+        # preserved for changes.csv compatibility.
+        pixel_cache.write_bytes(zlib.compress(rgba, 3))
+        stamp_cache.write_text(observed)
     prev_cells = None
     if cache.exists():
         try:
@@ -598,14 +764,157 @@ def _stop(*_):
     # SIGTERM (docker stop) -> unwind into the try/finally so shutdown is recorded.
     raise KeyboardInterrupt
 
+
+class ImageWorker:
+    """A bounded background queue: slow images cannot block the short feed buffer.
+
+    A single worker preserves baseline order for repeated tiles. Skipped images
+    are recorded explicitly; they must not silently become 'no block changes'.
+    """
+    def __init__(self):
+        self.jobs = queue.Queue(maxsize=max(1, DIFF_BUDGET * 4))
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def submit(self, url, name, tile_ts):
+        try:
+            self.jobs.put_nowait((url, name, tile_ts))
+        except queue.Full:
+            append_csv(COLLECTION_LOG, COLLECTION_FIELDS, {"time": now(), "source": "image", "reason": "queue-full", "tile": url, "tile_ts": tile_ts})
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                url, name, tile_ts = self.jobs.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                if SAVE_IMAGES:
+                    # Archive and compare the SAME response. Two requests can
+                    # straddle another render and disagree about the evidence.
+                    req = urllib.request.Request(url, headers={"User-Agent": "dynmap-tracker"})
+                    with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+                        data = response.read()
+                        response_headers = getattr(response, "headers", None)
+                        record_image_metadata(response, data, url, tile_ts)
+                    save_chunk_image(url, name, tile_ts, data=data)
+                    if DIFF_MAP and _diff_geometry_ok and name.startswith(DIFF_MAP + "/"):
+                        diff_tile(url, name, tile_ts, data=data, response_headers=response_headers)
+                elif DIFF_MAP and _diff_geometry_ok and name.startswith(DIFF_MAP + "/"):
+                    diff_tile(url, name, tile_ts)
+            except Exception as e:
+                append_csv(COLLECTION_LOG, COLLECTION_FIELDS, {"time": now(), "source": "image", "reason": error_reason(e), "tile": url, "tile_ts": tile_ts})
+            finally:
+                self.jobs.task_done()
+
+
+def record_image_metadata(response, data, url, tile_ts):
+    """Header/body agreement from one response, not exact block action time.
+
+    Source and collection rationale: docs/research/2026-10-15-dynmap-sources.md,
+    MapStorageResourceHandler.handle, lines 88-120. Missing headers are allowed.
+    """
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return
+    append_csv(IMAGE_METADATA_LOG, IMAGE_METADATA_FIELDS, dict(time=now(), tile_ts=tile_ts, tile=url,
+        sha256=hashlib.sha256(data).hexdigest(), http_etag=headers.get("ETag", ""),
+        http_last_modified=headers.get("Last-Modified", ""), http_content_length=headers.get("Content-Length", "")))
+
+
+def roster_loop(stop):
+    last_players, last_recorded = None, 0.0
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            count, players = ping_players(MC_HOST, MC_PORT)
+            # A heartbeat establishes that a quiet roster was actually observed.
+            if (count, players) != last_players or started - last_recorded >= 30:
+                record_players(count, players)
+                last_players, last_recorded = (count, players), started
+        except Exception as e:
+            append_csv(PLAYERS_LOG, PLAYERS_FIELDS, {"time": now(), "error": error_reason(e)})
+        stop.wait(max(0.05, POLL - (time.monotonic() - started)))
+
+
+def record_feed_details(data, seen):
+    """Keep public identity edges and genuine published positions, if present.
+
+    Dynmap ClientUpdateComponent deliberately substitutes bogus world/0,64,0
+    for hidden positions. Those must never be treated as a position fix.
+    See docs/research/2026-10-15-dynmap-sources.md.
+    """
+    for update in data.get("updates", []):
+        if update.get("type") not in ("playerjoin", "playerquit"):
+            continue
+        key = (update.get("type"), update.get("account"), update.get("timestamp"))
+        if key in seen:
+            continue
+        seen.add(key)
+        append_csv(FEED_EVENTS_LOG, FEED_EVENT_FIELDS, {"time": now(), "source_time": tile_time(update.get("timestamp")),
+                   "type": update["type"], "account": update.get("account", "")})
+    for player in data.get("players", []):
+        world = player.get("world", "")
+        if world != WORLD_NAME or not player.get("account"):
+            continue
+        if not all(isinstance(player.get(k), (float, int)) for k in ("x", "y", "z")):
+            continue
+        append_csv(POSITIONS_LOG, POSITION_FIELDS, dict(time=now(), account=player["account"], world=world,
+                   x=player["x"], y=player["y"], z=player["z"]))
+
+
+def fetch_feed(url_base, cursor):
+    """Record successful empty snapshots distinctly from network/feed failures.
+
+    A quiet map is not evidence of stationary/offline players. This heartbeat
+    measures public-feed availability; it supplies no additional positions.
+    """
+    started = time.monotonic()
+    try:
+        data = fetch_json(url_base + str(cursor))
+        if data.get("error"):
+            raise ValueError("Dynmap: " + str(data["error"]))
+    except Exception as error:
+        append_csv(FEED_POLLS_LOG, FEED_POLL_FIELDS, dict(time=now(), cursor=cursor,
+            duration_ms=round((time.monotonic()-started)*1000, 1), error=error_reason(error)))
+        raise
+    updates = data.get("updates", [])
+    append_csv(FEED_POLLS_LOG, FEED_POLL_FIELDS, dict(time=now(), cursor=cursor,
+        server_ts=data.get("timestamp", ""), updates=len(updates),
+        tiles=sum(update.get("type")=="tile" for update in updates),
+        duration_ms=round((time.monotonic()-started)*1000, 1)))
+    return data
+
+
+def valid_diff_geometry(configuration):
+    """Only the validated 16px/block overhead projection gives block cells.
+
+    The same prefix can later name a different perspective. Refuse unsupported
+    projections instead of silently reporting wrong block coordinates.
+    """
+    for world in configuration.get("worlds", []):
+        if world.get("name") != WORLD_NAME:
+            continue
+        for mp in world.get("maps", []):
+            if mp.get("prefix", mp.get("name")) != DIFF_MAP:
+                continue
+            matrix = mp.get("worldtomap", [])
+            expected = [16, 0, 0, 0, 0, -16]
+            return len(matrix) >= 6 and int(mp.get("tilescale", 0)) == 0 and all(
+                abs(matrix[i] - expected[i]) < 1e-6 for i in range(6))
+    return False
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, _stop)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _stop)
 
     # Put our clock on the server's before writing anything, so "time" and
     # "tile_ts" in the same row are comparable and the log needs no correction
     # after the fact.
-    global _clock_offset
+    global _clock_offset, _diff_geometry_ok
     if CLOCK_SYNC:
         measured = measure_clock_offset(f"{DYNMAP_URL}/up/world/{WORLD_NAME}/0")
         if measured is None:
@@ -622,7 +931,12 @@ def main():
     record_event("tracker starting" + (f" (clock {_clock_offset:+.1f}s)" if CLOCK_SYNC and _clock_offset else ""))
 
     last_ts = 0
-    last_players = None
+    seen_tiles, seen_feed = {}, set()
+    worker = ImageWorker()
+    roster_stop = threading.Event()
+    roster_thread = threading.Thread(target=roster_loop, args=(roster_stop,), daemon=True)
+    roster_thread.start()
+    config_hash = None
     url_base = f"{DYNMAP_URL}/up/world/{WORLD_NAME}/"
 
     log(f"dynmap={DYNMAP_URL}  server={MC_HOST}:{MC_PORT}  map_type={MAP_TYPE or '(all)'}")
@@ -630,10 +944,24 @@ def main():
 
     try:
         while True:
+            poll_started = time.monotonic()
             # ---- chunk (map tile) changes from Dynmap ----
             try:
-                data = fetch_json(url_base + str(last_ts))
+                data = fetch_feed(url_base, last_ts)
                 record_world(data)
+                record_feed_details(data, seen_feed)
+                if len(seen_feed) > 10000:
+                    seen_feed.clear()
+                if config_hash != data.get("confighash") or not (OUT / "configuration.json").exists():
+                    try:
+                        configuration = fetch_json(DYNMAP_URL + "/up/configuration")
+                        (OUT / "configuration.json").write_text(json.dumps(configuration, indent=2), encoding="utf-8")
+                        config_hash = data.get("confighash")
+                        _diff_geometry_ok = valid_diff_geometry(configuration)
+                        if DIFF_MAP and not _diff_geometry_ok:
+                            append_csv(COLLECTION_LOG, COLLECTION_FIELDS, {"time": now(), "source": "configuration", "reason": "unsupported-diff-geometry"})
+                    except Exception as e:
+                        append_csv(COLLECTION_LOG, COLLECTION_FIELDS, {"time": now(), "source": "configuration", "reason": error_reason(e)})
                 diffs_left = DIFF_BUDGET
 
                 for u in data.get("updates", []):
@@ -645,6 +973,14 @@ def main():
                     if name.rsplit("/", 1)[-1].startswith("z"):
                         continue  # skip zoomed-out duplicates, keep only native tiles
                     tile_ts = u.get("timestamp")
+                    if not plausible_epoch(tile_ts):
+                        continue
+                    key = (name, tile_ts)
+                    if key in seen_tiles:
+                        continue
+                    seen_tiles[key] = True
+                    if len(seen_tiles) > 20000:
+                        del seen_tiles[next(iter(seen_tiles))]
                     tile_url = f"{DYNMAP_URL}/tiles/{WORLD_NAME}/{name}"
                     append_chunk({
                         "time": now(),
@@ -652,13 +988,18 @@ def main():
                         "tile_ts": tile_ts,
                         "tile": tile_url,
                     })
-                    if SAVE_IMAGES:
-                        save_chunk_image(tile_url, name, tile_ts)
-                    if DIFF_MAP and name.startswith(DIFF_MAP + "/") and diffs_left > 0:
-                        diffs_left -= 1
-                        diff_tile(tile_url, name, tile_ts)
+                    wants_diff = DIFF_MAP and _diff_geometry_ok and name.startswith(DIFF_MAP + "/")
+                    if SAVE_IMAGES or wants_diff:
+                        if diffs_left > 0:
+                            diffs_left -= 1
+                            worker.submit(tile_url, name, tile_ts)
+                        else:
+                            append_csv(COLLECTION_LOG, COLLECTION_FIELDS, {"time": now(), "source": "image", "reason": "poll-budget", "tile": tile_url, "tile_ts": tile_ts})
 
-                last_ts = data.get("timestamp", last_ts)  # advance the poll cursor
+                # Overlap protects inclusive millisecond boundaries and updates
+                # published just after the server snapshot. Deduplicate above.
+                if plausible_epoch(data.get("timestamp")):
+                    last_ts = max(last_ts, data["timestamp"] - 2000)
 
             except Exception as e:
                 reason = error_reason(e)
@@ -668,20 +1009,15 @@ def main():
                 # gap, so this must not be folded into tile_time ordering.
                 append_chunk({"time": now(), "error": reason})
 
-            # ---- player count + list from the Minecraft server itself ----
-            try:
-                count, players = ping_players(MC_HOST, MC_PORT)
-                if (count, players) != last_players:
-                    record_players(count, players)
-                    last_players = (count, players)
-            except Exception as e:
-                reason = error_reason(e)
-                log(f"player ping error: {reason}")
-                append_csv(PLAYERS_LOG, PLAYERS_FIELDS, {"time": now(), "error": reason})
-
-            time.sleep(POLL)
+            time.sleep(max(0.05, POLL - (time.monotonic() - poll_started)))
 
     finally:
+        roster_stop.set()
+        roster_thread.join(timeout=TIMEOUT + 1)
+        worker.stop.set()
+        worker.thread.join(timeout=TIMEOUT + 1)
+        if worker.thread.is_alive() or not worker.jobs.empty():
+            append_csv(COLLECTION_LOG, COLLECTION_FIELDS, {"time": now(), "source": "image", "reason": "shutdown-with-pending-images:" + str(worker.jobs.qsize())})
         # Mark shutdown in both lists so on/off gaps are distinguishable from live data.
         record_event("tracker stopped")
         log("tracker stopped")

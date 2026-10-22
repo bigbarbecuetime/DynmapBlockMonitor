@@ -25,6 +25,7 @@
       <span aria-hidden="true">&#9679;</span> Live
     </button>
     <button class="btn" id="loadBtn" title="Load or reload CSV files">Data&hellip;</button>
+    <button class="btn" id="historyBtn" hidden title="Read another bounded batch of earlier history">Load earlier</button>
     <button class="btn btn--icon" id="themeBtn" title="Switch light / dark theme" aria-label="Switch theme">&#9788;</button>
   </header>
 
@@ -69,11 +70,12 @@
             <span>Heat measures</span>
             <select id="heatMetric">
               <option value="count">Density &mdash; how many changes (blue)</option>
-              <option value="last">Newest &mdash; most recent change (green)</option>
-              <option value="recency">Recency &mdash; decaying (amber)</option>
+              <option value="recency">Recent activity &mdash; fades over time (amber)</option>
             </select>
           </div>
         </div>
+
+        <p class="hint" id="heatMetricHelp">Density counts changes. Recent activity gives more weight to newer changes; repeated changes add up.</p>
 
         <div class="row">
           <div class="field">
@@ -128,6 +130,11 @@
           <button class="btn btn--icon" id="zoomIn" aria-label="Zoom in">+</button>
         </div>
       </div>
+    </details>
+
+    <details class="group" id="regionGroup">
+      <summary>Likely player regions</summary>
+      <div class="group__body" id="regionPanel"></div>
     </details>
 
     <details class="group" open>
@@ -271,6 +278,14 @@
       <div id="trackPanel"></div>
     </details>
 
+    <!-- A crossing is a claim about two places at once, so it gets its own
+         panel rather than a line inside one end's. Opened by clicking the
+         dashed hop on the map, or an entry in a track's event list. -->
+    <details class="group" id="eventGroup">
+      <summary>Selected crossing</summary>
+      <div id="eventPanel"></div>
+    </details>
+
     <details class="group" id="tileGroup">
       <summary>Selected tile</summary>
       <div id="tilePanel"></div>
@@ -383,9 +398,10 @@
     </div>
 
     <div class="dock__chart">
-      <canvas id="timeCanvas"></canvas>
+      <canvas id="timeCanvas" aria-label="Timeline: left click sets the cursor; drag the start or end handle to change the window; middle mouse pans; scroll zooms" title="Click: cursor · Drag green ends: window · Middle drag: pan · Scroll: zoom"></canvas>
       <div class="tip" id="timeTip" hidden></div>
     </div>
+    <div class="dock__hint">Click: cursor <span aria-hidden="true">&middot;</span> Drag green ends: window <span aria-hidden="true">&middot;</span> Middle drag: pan <span aria-hidden="true">&middot;</span> Scroll: zoom</div>
     <div class="dock__axis">
       <span class="ts" id="axisA">&mdash;</span>
       <span id="axisMid"></span>
@@ -439,9 +455,13 @@
 
 <script src="js/csv.js"></script>
 <script src="js/model.js"></script>
+<script src="js/compute.js"></script>
+<script src="js/image-cache.js"></script>
 <script src="js/tiles.js"></script>
 <script src="js/timeline.js"></script>
 <script src="js/infer.js"></script>
+<script src="js/overrides.js"></script>
+<script src="js/regions.js"></script>
 <script src="js/panels.js"></script>
 <script src="js/app.js"></script>
 </body>
