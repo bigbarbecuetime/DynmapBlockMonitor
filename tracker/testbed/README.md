@@ -75,31 +75,43 @@ change that helps one level often costs another.
 
 Measured 2026-10-22 on the `suite` slot (Purpur 26.3, natural world), occupancy
 defaults vs the old track pipeline, same scorer. Cells are prec32 / found64 /
-missed, in %:
+missed, in %. Each level is one capture of 25-100 samples, so a few points
+either way is one or two samples:
 
 | level | old tracks | occupancy | notes |
 |---|---|---|---|
-| g1 solo | 42 / 58 / 42 | 58 / 67 / 21 | walking is the weak part (delay x speed) |
-| g2 two apart | 67 / 90 / 10 | 90 / 95 / 5 | ECE 0.05 |
-| g3 three apart | 10 / 13 / 87 | 72 / 85 / 8 | ECE 0.08 |
-| g4 five apart | 0 / 0 / 100 | 5 / 4 / 84 | joins every 60 s ~ render delay, plus a render-magnet base: unsolved |
-| g5 joins in one poll | 48 / 54 / 46 | 91 / 94 / 4 | resolved from the leaves (reverse start) |
-| g6 together | 17 / 32 / 68 | 39 / 48 / 15 | ranked 73; who is where inside one box is not observable |
-| g7 pearls, stasis | 67 / 71 / 29 | 79 / 90 / 6 | after a jump: 88% found |
-| g8 portals (magnet base) | 0 / 0 / 100 | 33 / 32 / 60 | queue ~10 min behind |
+| g1 solo | 42 / 58 / 42 | 79 / 79 / 8 | solo settings (below); still 100 / 100, walking 50 / 50 |
+| g1b solo, 25 min | - | 88 / 88 / 8 | still 100 / 100; the misses are walks with no renders on the way |
+| g2 two apart | 67 / 90 / 10 | 87 / 90 / 8 | ECE 0.08 |
+| g3 three apart | 10 / 13 / 87 | 72 / 87 / 8 | ECE 0.08 |
+| g4 five apart | 0 / 0 / 100 | 34 / 33 / 49 | was 5 / 4 / 84 before `headSteps`; what is left is quiet bases drifting to the busy one |
+| g5 joins in one poll | 48 / 54 / 46 | 85 / 94 / 4 | resolved from the leaves (reverse start) |
+| g6 together | 17 / 32 / 68 | 43 / 55 / 9 | ranked 70; who is where inside one box is not observable |
+| g7 pearls, stasis | 67 / 71 / 29 | 71 / 81 / 17 | after a jump: 88% found |
+| g8 portals (magnet base) | 0 / 0 / 100 | 32 / 29 / 60 | queue ~10 min behind |
 | g9 portals, quiet | 22 / 32 / 68 | 75 / 79 / 2 | after an exit: 77% found; short trips from a quiet base read as "still there" |
-| p263 crowd (5 real clients) | 0 / 0 / 100 | 28 / 86 / 3 | ECE 0.04 |
+| p263 crowd (5 real clients) | 0 / 0 / 100 | 28 / 85 / 4 | ECE 0.04 |
 
 **Still vs moving.** `score_occupancy.js` also reports samples where the player
 stands, mines or builds ("still") apart from walking and sprinting ("moving").
-On g1 still samples are 93 / 93 (within 32 / found within 64), moving ones
-10 / 30. That is the signal, not the tuning: walking covers 130 blocks per 30 s
-step, a render lands 0-60 s after its tick (Dynmap batches a tile's updates,
-and a backlog adds minutes), and even an idealised estimator -- the centre of
-the renders' extent with the delay window chosen from the truth -- puts only
-1-2 of g1's 10 walking samples within 32 blocks. The render delay is
-estimated per two minutes of render time and shown in the viewer's "Who is
-where" panel, where it can be pinned by hand.
+Walking covers 130 blocks per 30 s step and a render lands tens of seconds
+after its tick, so a walker is misplaced by speed x delay error: 10 s of error
+is 43 blocks. On g1 the walk's leading-edge renders came a steady 60-70 s after
+the box reached them, but the default delay grid jumps 50 -> 80 s with a 30%
+spread. With one name online (`solo` in `occupancy.js` DEFAULTS) the model uses
+a 10 s delay grid, a 15% spread and walking headings (still, or one of eight
+directions at walking pace, persisting step to step): g1 walking samples went
+10 / 30 -> 50 / 50 and still 93 -> 100. With several names the same settings
+let identities swap around joins and sprints (g3 72 -> 62) and cost 1.6x, so
+they stay off there. The render delay is estimated per two minutes of render
+time and shown in the viewer's "Who is where" panel, where it can be pinned by
+hand.
+
+**Joins a minute apart (g4).** A joiner's first ticks can land a step before
+its login: the status poll lags up to 10 s and the delay has a spread. Those
+renders went to whoever was online, who then sat on the joiner's base, and every
+later name ended up one base along. `headSteps` (default 1) starts a joiner's
+chain one step before its login, mirroring `tailSteps` after a logout.
 
 Two capture hazards found the hard way: pre-generating ground with Dynmap
 paused still QUEUES every generated chunk (the plugin now purges the queue

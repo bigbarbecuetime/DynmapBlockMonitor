@@ -90,8 +90,19 @@ window.DV = window.DV || {};
     hiddenSpread: 24,   // chunks per step the hidden layer diffuses (nether walking is 8x)
     hiddenLoginShare: 0.05,
     hiddenCost: 0.6,    // nats per step charged for being hidden rather than visible somewhere explained
+    solo: {             // settings for a stretch with one name online (see runSegment)
+      velocity: true, delayJitter: 0.15,
+      delayCands: [5000, 15000, 25000, 35000, 45000, 55000, 65000, 75000, 90000, 110000, 135000, 180000, 270000, 400000, 600000, 900000]
+    },
+    velocity: false,    // carry a walking heading (see HEADINGS); ~1.6x the work
+    velStep: 8,         // chunks per step while walking (4.3 blocks/s x 30 s)
+    velBlur: 2,         // speed and angle spread of a heading, chunks
+    velGo: 0.05,        // still -> walking, per step
+    velStop: 0.15,      // walking -> still, per step
+    velTurn: 0.1,       // walking -> a neighbouring heading, per step
     relogin: 0.15,      // share of a returning login prior that is uniform
     tailSteps: 1,       // steps a name's box may still render after a logout
+    headSteps: 1,       // ...and before its login: the status poll and the delay's spread can put a joiner's first ticks a step early
     sweeps: 5,
     reverseStart: "auto", // time-reversed first sweep: "auto" (joins more crowded than leaves), true (fit both, keep the better score), false
     closeJoinMs: 90000,   // joins this close are ones the render delay cannot separate
@@ -415,6 +426,12 @@ window.DV = window.DV || {};
   /* ---- one run (an episode, or one segment of a long one) ----------------- */
 
   function runSegment(model, sessions, seg, o, carry) {
+    /* One name: nobody to mistake them for, so the finer delay grid and the
+       walking headings only add (g1 58 -> 79% within 32 blocks). With several
+       names they made identities swap around joins and sprints, and cost 1.6x. */
+    var who = new Set();
+    sessions.forEach(function (ss) { if (ss.endMs >= seg.runStart && ss.startMs <= seg.runEnd) who.add(ss.name); });
+    if (o.solo && who.size <= 1) o = Object.assign({}, o, o.solo);
     var step = o.stepMs, R = o.tickR, RT = R + 1 + o.tailRings;
     var t0 = Math.floor(seg.runStart / step) * step - (carry ? 0 : step);
     var T = Math.ceil((seg.runEnd - t0) / step) + o.tailSteps + 2;
@@ -537,7 +554,12 @@ window.DV = window.DV || {};
         var a = Math.max(0, Math.round((ss.startMs - t0) / step - 0.5));
         var b = Math.min(T - 1, Math.floor((ss.endMs - t0) / step - 0.5));
         for (var k = a; k <= b; k++) p.online[k] = 1;
-        for (k = a; k <= Math.min(T - 1, b + o.tailSteps); k++) p.emit[k] = 1;
+        /* headSteps: a joiner's first ticks can land a step before its login
+           (the status poll lags up to 10 s and the delay has a spread). Lost,
+           they leave its own box thinly explained and go to whoever else is
+           online -- on g4, five joins a minute apart, every name ended up one
+           base along. So the chain starts that much early. */
+        for (k = Math.max(0, a - o.headSteps); k <= Math.min(T - 1, b + o.tailSteps); k++) p.emit[k] = 1;
         if (ss.endMs > seg.runEnd) p.runsOn = true;
       });
       p.post = new Array(T); p.hidden = new Float32Array(T);
@@ -690,7 +712,7 @@ window.DV = window.DV || {};
     /* Prior for a name's first step: the previous segment's belief if it was
        online then, else anywhere in this stretch's grids. */
     function loginPrior(name) {
-      var v = new Float64Array(N), h = new Float64Array(N), k, placed = 0, hid = 0;
+      var v = new Float64Array(NV), h = new Float64Array(N), k, placed = 0, hid = 0;
       var c = carry && carry.get(name);
       if (c) {
         for (k = 0; k < c.cells.length; k += 3) {
@@ -705,6 +727,7 @@ window.DV = window.DV || {};
         for (k = 0; k < N; k++) { v[k] += rest * (1 - o.hiddenLoginShare); h[k] += rest * o.hiddenLoginShare; }
         return { v: v, h: h };
       }
+      // A fresh login starts still (the heading layers fill in from there).
       var uni = 1 / N;
       for (k = 0; k < N; k++) { v[k] = uni * (1 - o.hiddenLoginShare); h[k] = uni * o.hiddenLoginShare; }
       return { v: v, h: h };
@@ -792,26 +815,96 @@ window.DV = window.DV || {};
       return s;
     }
 
+    /* HEADINGS. Without momentum a walker's belief either stays put or
+       diffuses each step, so it sits at the old spot until the renders force
+       a jump: estimates trail (or, with a long delay, lead) by a step or two,
+       100+ blocks at walking pace. With o.velocity the visible belief carries
+       a heading: layer 0 is still, layers 1..8 are walking in one of eight
+       directions at o.velStep chunks per step. A heading persists (keep),
+       turns to a neighbouring heading, or stops; a still player starts off in
+       any heading. Each moving layer is shifted along its heading and blurred
+       by o.velBlur, so a walk between two places is carried along the line
+       instead of waiting for evidence at every step. */
+    var L = o.velocity ? 9 : 1, NV = N * L;
+    var DIRS = [[1, 0], [0.75, 0.75], [0, 1], [-0.75, 0.75], [-1, 0], [-0.75, -0.75], [0, -1], [0.75, -0.75]].map(function (d) {
+      return [Math.round(d[0] * o.velStep), Math.round(d[1] * o.velStep)];
+    });
+    function layer(v, l) { return v.subarray(l * N, (l + 1) * N); }
+    // Sum of the visible layers per chunk, into out (length N).
+    function collapse(v, out) {
+      out = out || new Float64Array(N);
+      if (L === 1) { out.set(v); return out; }
+      for (var k = 0; k < N; k++) { var s = 0; for (var l = 0; l < L; l++) s += v[l * N + k]; out[k] = s; }
+      return out;
+    }
+    // out += w * (x moved by (dx, dz) chunks), inside each grid; mass leaving a grid is dropped.
+    function shiftAdd(x, dx, dz, w, out) {
+      sp.blocks.forEach(function (b) {
+        for (var z = 0; z < b.H; z++) {
+          var z2 = z + dz;
+          if (z2 < 0 || z2 >= b.H) continue;
+          for (var xx = 0; xx < b.W; xx++) {
+            var x2 = xx + dx;
+            if (x2 < 0 || x2 >= b.W) continue;
+            out[b.off + z2 * b.W + x2] += w * x[b.off + z * b.W + xx];
+          }
+        }
+      });
+    }
+    var velA = L > 1 ? new Float64Array(N) : null, velB = L > 1 ? new Float64Array(N) : null;
+
     // One transition, forward, and its transpose (the blurs are symmetric).
     function transition(v, h, outV, outH) {
       var k, tot = sum(v), stayVis = 1 - o.enter - teleport;
       outV.fill(0); outH.fill(0);
-      for (var j = 0; j < o.move.length; j++) sp.blurAdd(v, o.move[j][0], stayVis * o.move[j][1], outV);
+      var S = layer(v, 0), oS = layer(outV, 0), vis = L > 1 ? collapse(v, velA) : v;
+      var stillShare = L > 1 ? 1 - o.velGo : 1;
+      for (var j = 0; j < o.move.length; j++) sp.blurAdd(S, o.move[j][0], stayVis * stillShare * o.move[j][1], oS);
+      if (L > 1) {
+        var keep = 1 - o.velStop - o.velTurn, D = L - 1;
+        for (var d = 1; d <= D; d++) {
+          // Mix into heading d, then move the mix along it.
+          velB.fill(0);
+          var M = layer(v, d), Ml = layer(v, d === 1 ? D : d - 1), Mr = layer(v, d === D ? 1 : d + 1);
+          for (k = 0; k < N; k++) velB[k] = keep * M[k] + o.velTurn / 2 * (Ml[k] + Mr[k]) + o.velGo / D * S[k];
+          velA.fill(0); sp.blurAdd(velB, o.velBlur, 1, velA);
+          shiftAdd(velA, DIRS[d - 1][0], DIRS[d - 1][1], stayVis, layer(outV, d));
+          for (k = 0; k < N; k++) oS[k] += stayVis * o.velStop * M[k];
+        }
+        vis = collapse(v, velA);
+      }
       var tp = teleport * tot / N;
-      for (k = 0; k < N; k++) { outV[k] += tp; outH[k] += o.enter * v[k]; }
+      for (k = 0; k < N; k++) { oS[k] += tp; outH[k] += o.enter * vis[k]; }
       sp.blurAdd(h, 0, (1 - o.exit) * 0.5, outH);
       sp.blurAdd(h, o.hiddenSpread, (1 - o.exit) * 0.5, outH);
-      sp.blurAdd(h, 2, o.exit, outV);
+      sp.blurAdd(h, 2, o.exit, oS);
     }
     function transitionT(v, h, outV, outH) {
       var k, stayVis = 1 - o.enter - teleport;
       outV.fill(0); outH.fill(0);
-      for (var j = 0; j < o.move.length; j++) sp.blurAdd(v, o.move[j][0], stayVis * o.move[j][1], outV);
-      var tp = teleport * sum(v) / N;
-      for (k = 0; k < N; k++) outV[k] += tp + o.enter * h[k];
+      var S = layer(v, 0), oS = layer(outV, 0), stillShare = L > 1 ? 1 - o.velGo : 1;
+      for (var j = 0; j < o.move.length; j++) sp.blurAdd(S, o.move[j][0], stayVis * stillShare * o.move[j][1], oS);
+      var tp = teleport * sum(S) / N, eh = h;
+      if (L > 1) {
+        var keep = 1 - o.velStop - o.velTurn, D = L - 1;
+        for (var d = 1; d <= D; d++) {
+          // Pull heading d's message back along its heading, then blur.
+          velB.fill(0);
+          shiftAdd(layer(v, d), -DIRS[d - 1][0], -DIRS[d - 1][1], 1, velB);
+          velA.fill(0); sp.blurAdd(velB, o.velBlur, stayVis, velA);
+          var Md = layer(outV, d), Ml = layer(outV, d === 1 ? D : d - 1), Mr = layer(outV, d === D ? 1 : d + 1);
+          for (k = 0; k < N; k++) {
+            Md[k] += keep * velA[k]; Ml[k] += o.velTurn / 2 * velA[k]; Mr[k] += o.velTurn / 2 * velA[k];
+            oS[k] += o.velGo / D * velA[k];
+          }
+        }
+        for (d = 1; d <= D; d++) { var Mo = layer(outV, d); for (k = 0; k < N; k++) Mo[k] += stayVis * o.velStop * S[k]; }
+      }
+      // Teleport and nether entry are open to every visible layer.
+      for (var l = 0; l < L; l++) { var Ol = layer(outV, l); for (k = 0; k < N; k++) Ol[k] += tp + o.enter * eh[k]; }
       sp.blurAdd(h, 0, (1 - o.exit) * 0.5, outH);
       sp.blurAdd(h, o.hiddenSpread, (1 - o.exit) * 0.5, outH);
-      sp.blurAdd(v, 2, o.exit, outH);
+      sp.blurAdd(S, 2, o.exit, outH);
     }
 
     /* What happens between step st-1 and st: "move" while the name is on,
@@ -821,16 +914,16 @@ window.DV = window.DV || {};
       if (!p.emit[st]) return "hold";
       return p.emit[st - 1] ? "move" : "relogin";
     }
+    // Back from a logout: mostly where they left, the rest anywhere (still).
     function relogin(v, h, outV, outH) {
-      var tot = sum(v) + sum(h), uni = o.relogin * tot / N, hs = o.hiddenLoginShare;
-      for (var k = 0; k < N; k++) {
-        outV[k] = v[k] * (1 - o.relogin) + uni * (1 - hs);
-        outH[k] = h[k] * (1 - o.relogin) + uni * hs;
-      }
+      var tot = sum(v) + sum(h), uni = o.relogin * tot / N, hs = o.hiddenLoginShare, k;
+      for (k = 0; k < NV; k++) outV[k] = v[k] * (1 - o.relogin);
+      for (k = 0; k < N; k++) { outV[k] += uni * (1 - hs); outH[k] = h[k] * (1 - o.relogin) + uni * hs; }
     }
     function reloginT(v, h, outV, outH) {
-      var hs = o.hiddenLoginShare, m = o.relogin * ((1 - hs) * sum(v) + hs * sum(h)) / N;
-      for (var k = 0; k < N; k++) { outV[k] = v[k] * (1 - o.relogin) + m; outH[k] = h[k] * (1 - o.relogin) + m; }
+      var hs = o.hiddenLoginShare, m = o.relogin * ((1 - hs) * sum(layer(v, 0)) + hs * sum(h)) / N, k;
+      for (k = 0; k < NV; k++) outV[k] = v[k] * (1 - o.relogin) + m;
+      for (k = 0; k < N; k++) outH[k] = h[k] * (1 - o.relogin) + m;
     }
 
     function span(p) {
@@ -841,7 +934,7 @@ window.DV = window.DV || {};
     // Prediction for step st from the chain's belief at st-1 (or its first prior).
     function predict(p, st, first, v, h) {
       if (st === first) { var pr = loginPrior(p.name); return { v: pr.v, h: pr.h }; }
-      var op = opAt(p, st), nv = new Float64Array(N), nh = new Float64Array(N);
+      var op = opAt(p, st), nv = new Float64Array(NV), nh = new Float64Array(N);
       if (op === "move") transition(v, h, nv, nh);
       else if (op === "relogin") relogin(v, h, nv, nh);
       else { nv.set(v); nh.set(h); }
@@ -854,16 +947,18 @@ window.DV = window.DV || {};
       var k, z0 = sum(v) + sum(h), sh = 0;
       if (p.emit[st]) {
         var l = evidence(st), eh;
-        sh = shiftFor(l, v); eh = Math.exp(-sh);
+        sh = shiftFor(l, L > 1 ? collapse(v, velB) : v); eh = Math.exp(-sh);
         // The factors are kept for the backward pass rather than recomputed
         // there (Float32: exponents capped at 80).
         var f32f = new Float32Array(N);
         for (k = 0; k < N; k++) { var a = l[k] - sh; f32f[k] = Math.exp(a > 80 ? 80 : a); }
         ev[st] = { fac: f32f, shift: sh };
-        for (k = 0; k < N; k++) { v[k] *= f32f[k]; h[k] *= eh; }
+        for (k = 0; k < NV; k++) v[k] *= f32f[k % N];
+        for (k = 0; k < N; k++) h[k] *= eh;
       }
       var z = sum(v) + sum(h);
-      for (k = 0; k < N; k++) { v[k] /= z; h[k] /= z; }
+      for (k = 0; k < NV; k++) v[k] /= z;
+      for (k = 0; k < N; k++) h[k] /= z;
       return p.emit[st] ? Math.log(z / z0) + sh : 0;
     }
     function f32(a) { return Float32Array.from(a); }
@@ -888,8 +983,8 @@ window.DV = window.DV || {};
           var pr = predict(names[i], st, f.first, f.v, f.h);
           f.v = pr.v; f.h = pr.h;
           var z = sum(f.v) + sum(f.h), mx = 0;
-          f.vis = new Float64Array(N);
-          for (var k = 0; k < N; k++) { f.vis[k] = f.v[k] / z; if (f.vis[k] > mx) mx = f.vis[k]; }
+          f.vis = collapse(f.v);
+          for (var k = 0; k < N; k++) { f.vis[k] /= z; if (f.vis[k] > mx) mx = f.vis[k]; }
           if (names[i].emit[st]) addCoverage(st, f.vis, 1);
           // A joiner's own box renders only after the render delay, so it keeps
           // first claim for a few steps, not just the step it joined at.
@@ -903,8 +998,9 @@ window.DV = window.DV || {};
           if (p.emit[st]) { addCoverage(st, f.vis, -1); others(st, 1); }
           update(p, st, f.v, f.h, f.ev);
           f.aV[st] = f32(f.v); f.aH[st] = f32(f.h);
-          if (o.keepFiltered) (p.filtered || (p.filtered = []))[st] = f32(f.v);
-          if (p.emit[st]) addCoverage(st, f.v, 1);
+          var fvis = L > 1 ? collapse(f.v) : f.v;
+          if (o.keepFiltered) (p.filtered || (p.filtered = []))[st] = f32(fvis);
+          if (p.emit[st]) addCoverage(st, fvis, 1);
         });
       }
       for (i = 0; i < P; i++) if (F[i].first >= 0) backward(i, F[i]);
@@ -927,17 +1023,17 @@ window.DV = window.DV || {};
           var f = F[i], p = names[i];
           if (f.first < 0 || st < f.first || st > f.last) continue;
           if (st === f.last) {
-            f.v = new Float64Array(N).fill((1 - o.hiddenLoginShare) / N); f.h = new Float64Array(N).fill(o.hiddenLoginShare / N);
+            f.v = new Float64Array(NV); f.v.fill((1 - o.hiddenLoginShare) / NV); f.h = new Float64Array(N).fill(o.hiddenLoginShare / N);
           } else {
-            var op = opAt(p, st + 1), nv = new Float64Array(N), nh = new Float64Array(N);
+            var op = opAt(p, st + 1), nv = new Float64Array(NV), nh = new Float64Array(N);
             if (op === "move") transitionT(f.v, f.h, nv, nh);
             else if (op === "relogin") reloginT(f.v, f.h, nv, nh);
             else { nv.set(f.v); nh.set(f.h); }
             f.v = nv; f.h = nh;
           }
           var z = sum(f.v) + sum(f.h), mx = 0;
-          f.vis = new Float64Array(N);
-          for (var k = 0; k < N; k++) { f.vis[k] = f.v[k] / z; if (f.vis[k] > mx) mx = f.vis[k]; }
+          f.vis = collapse(f.v);
+          for (var k = 0; k < N; k++) { f.vis[k] /= z; if (f.vis[k] > mx) mx = f.vis[k]; }
           if (p.emit[st]) addCoverage(st, f.vis, 1);
           var since = p.runsOn ? Infinity : f.last - st;
           for (var bk = st + 1; bk <= f.last && isFinite(since); bk++) if (!p.emit[bk]) { since = bk - 1 - st; break; }
@@ -950,13 +1046,15 @@ window.DV = window.DV || {};
           update(p, st, f.v, f.h, f.ev);
           if (st === f.first && p.carried) {
             // The previous segment's belief is this chain's start, whichever way time runs.
-            var cp = loginPrior(p.name), zz = 0, k2;
-            for (k2 = 0; k2 < N; k2++) { f.v[k2] *= cp.v[k2]; f.h[k2] *= cp.h[k2]; zz += f.v[k2] + f.h[k2]; }
-            for (k2 = 0; k2 < N; k2++) { f.v[k2] /= zz; f.h[k2] /= zz; }
+            var cp = loginPrior(p.name), cpos = collapse(cp.v), zz = 0, k2;
+            for (k2 = 0; k2 < NV; k2++) { f.v[k2] *= cpos[k2 % N]; zz += f.v[k2]; }
+            for (k2 = 0; k2 < N; k2++) { f.h[k2] *= cp.h[k2]; zz += f.h[k2]; }
+            for (k2 = 0; k2 < NV; k2++) f.v[k2] /= zz;
+            for (k2 = 0; k2 < N; k2++) f.h[k2] /= zz;
           }
-          var hs = sum(f.h);
-          p.post[st] = f32(f.v); p.hidden[st] = hs;
-          if (p.emit[st]) addCoverage(st, f.v, 1);
+          var hs = sum(f.h), rvis = L > 1 ? collapse(f.v) : f.v;
+          p.post[st] = f32(rvis); p.hidden[st] = hs;
+          if (p.emit[st]) addCoverage(st, rvis, 1);
         });
       }
       rebuildCoverage();
@@ -988,11 +1086,12 @@ window.DV = window.DV || {};
 
     function backward(pi, f) {
       var p = names[pi], st, k, first = f.first, last = f.last, aV = f.aV, aH = f.aH, ev = f.ev;
-      var bV = new Float64Array(N).fill(1), bH = new Float64Array(N).fill(1);
-      var wv = new Float64Array(N), wh = new Float64Array(N), sV = new Float64Array(N), sH = new Float64Array(N);
+      var bV = new Float64Array(NV).fill(1), bH = new Float64Array(N).fill(1);
+      var wv = new Float64Array(NV), wh = new Float64Array(N), sV = new Float64Array(NV), sH = new Float64Array(N);
       for (st = last; st >= first; st--) {
-        var gv = new Float32Array(N), gtot = 0, ghid = 0;
-        for (k = 0; k < N; k++) { var a = aV[st][k] * bV[k], b = aH[st][k] * bH[k]; gv[k] = a; gtot += a + b; ghid += b; }
+        var gv = new Float32Array(N), gtot = 0, ghid = 0, av = aV[st], ah = aH[st];
+        for (k = 0; k < N; k++) { var b = ah[k] * bH[k]; gtot += b; ghid += b; }
+        for (var l = 0; l < L; l++) for (k = 0; k < N; k++) { var a = av[l * N + k] * bV[l * N + k]; gv[k] += a; gtot += a; }
         for (k = 0; k < N; k++) gv[k] /= gtot;
         p.post[st] = gv; p.hidden[st] = ghid / gtot;
         // The hidden layer's spread, kept for handing to the next segment.
@@ -1005,15 +1104,17 @@ window.DV = window.DV || {};
         var e2 = ev[st];
         if (e2) {
           var ff = e2.fac, fh = Math.exp(-e2.shift);
-          for (k = 0; k < N; k++) { wv[k] = bV[k] * ff[k]; wh[k] = bH[k] * fh; }
+          for (k = 0; k < NV; k++) wv[k] = bV[k] * ff[k % N];
+          for (k = 0; k < N; k++) wh[k] = bH[k] * fh;
         } else { wv.set(bV); wh.set(bH); }
         // Ping-pong the two message buffers instead of allocating per step.
         var ov = sV, oh = sH, op2 = opAt(p, st);
         if (op2 === "move") transitionT(wv, wh, ov, oh);
         else if (op2 === "relogin") reloginT(wv, wh, ov, oh);
         else { ov.set(wv); oh.set(wh); }
-        var zb = 0; for (k = 0; k < N; k++) zb += ov[k] + oh[k];
-        for (k = 0; k < N; k++) { ov[k] /= zb; oh[k] /= zb; }
+        var zb = sum(ov) + sum(oh);
+        for (k = 0; k < NV; k++) ov[k] /= zb;
+        for (k = 0; k < N; k++) oh[k] /= zb;
         sV = bV; sH = bH; bV = ov; bH = oh;
       }
     }
