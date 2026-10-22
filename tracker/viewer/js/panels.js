@@ -1006,6 +1006,27 @@ window.DV = window.DV || {};
     }
     function sw(name) { return '<span class="swatch" style="background:' + ui.colour(name) + '"></span>'; }
     var parts = [];
+    /* RENDER DELAY. Renders arrive a queue delay after what caused them, and
+       for a moving player every second of error is 4-6 blocks. The model
+       estimates it per two minutes of render time; it is shown here, and can
+       be pinned when the reviewer knows better (a full render, a restart). */
+    if (v.delay) {
+      var ser = v.delay.series || [], dmin = Infinity, dmax = 0, spark = "";
+      ser.forEach(function (d) { dmin = Math.min(dmin, d[1]); dmax = Math.max(dmax, d[1]); });
+      if (ser.length > 1) {
+        var Wd = 120, Hd = 16, top = Math.max(dmax, 60000), t0d = ser[0][0], t1d = ser[ser.length - 1][0];
+        spark = '<svg width="' + Wd + '" height="' + Hd + '" style="vertical-align:middle" role="img" aria-label="estimated delay over the window"><polyline fill="none" stroke="var(--text-2)" stroke-width="1.5" points="' +
+          ser.map(function (d) { return ((d[0] - t0d) / Math.max(1, t1d - t0d) * (Wd - 2) + 1).toFixed(1) + "," + (Hd - 1 - d[1] / top * (Hd - 2)).toFixed(1); }).join(" ") + '"/></svg>';
+      }
+      var opts = [0, 15, 30, 45, 60, 90, 120, 180, 300].map(function (s) {
+        return '<option value="' + s + '"' + (s === (ui.delaySec || 0) ? " selected" : "") + ">" + (s ? s + " s" : "Auto") + "</option>";
+      }).join("");
+      parts.push('<div class="row row--wrap" style="padding:8px 12px 0;font-size:11.5px;color:var(--text-2)">Render delay ' +
+        '<select data-delay>' + opts + "</select> " +
+        (v.delay.auto ? "estimated " + (v.delay.nowMs !== null ? Math.round(v.delay.nowMs / 1000) + " s now" : "&mdash;") +
+          (ser.length > 1 ? ", " + Math.round(dmin / 1000) + "&ndash;" + Math.round(dmax / 1000) + " s in view " + spark : "")
+          : "pinned at " + Math.round(v.delay.fixedMs / 1000) + " s") + "</div>");
+    }
     if (v.area) {
       parts.push('<div class="row row--wrap" style="padding:8px 12px 0"><span style="font-size:11.5px;color:var(--text-2)">Within</span>' +
         [32, 64, 128, 256].map(function (r) {
@@ -1055,6 +1076,8 @@ window.DV = window.DV || {};
       '&ldquo;Elsewhere&rdquo; is another dimension (the map only shows the overworld). ' +
       'Strip: certainty per step, grey = elsewhere.</p>');
     root.innerHTML = parts.join("");
+    var dsel = root.querySelector("select[data-delay]");
+    if (dsel && ui.onDelay) dsel.addEventListener("change", function () { ui.onDelay(Number(dsel.value)); });
     Array.prototype.forEach.call(root.querySelectorAll("button[data-r]"), function (b) {
       b.addEventListener("click", function () { ui.onRadius(Number(b.getAttribute("data-r"))); });
     });

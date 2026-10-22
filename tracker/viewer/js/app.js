@@ -973,13 +973,16 @@
       $("occCount").textContent = "";
       return;
     }
-    var dataKey = [m.tiles.length, m.snapshots.length, Math.floor(m.bounds.maxMs / 60000), state.historyReady ? "h" : "m"].join("|");
+    /* The render delay is estimated by the model per two minutes of render
+       time; the reviewer can pin it instead (state.occDelay, seconds). */
+    var occOptions = state.occDelay ? { delayEM: false, delayMedianMs: state.occDelay * 1000, delaySigma: 0.35 } : {};
+    var dataKey = [m.tiles.length, m.snapshots.length, Math.floor(m.bounds.maxMs / 60000), state.historyReady ? "h" : "m", state.occDelay || "auto"].join("|");
     var windowKey = dataKey + "|" + w.t0 + "|" + w.t1;
     var key = windowKey + "|" + Math.floor(c / 10000) + "|" + JSON.stringify(state.occArea || null);
     if (key === occ.key) return;
     occ.key = key;
     if (occ.inflight) { occ.again = true; return; }
-    var wantHistory = windowKey !== occ.windowKey, q = { from: w.t0, to: w.t1, cursor: c, area: state.occArea || null, history: wantHistory, maxSteps: 240 };
+    var wantHistory = windowKey !== occ.windowKey, q = { from: w.t0, to: w.t1, cursor: c, area: state.occArea || null, history: wantHistory, maxSteps: 240, occOptions: occOptions };
     occ.inflight = true;
     $("occCount").textContent = "computing…";
     var work = state.historyReady && compute
@@ -988,8 +991,8 @@
           // Main thread (no worker, or not in history mode): yield a frame first.
           setTimeout(function () {
             if (occ.cacheModel !== m) { occ.cacheModel = m; occ.cache = {}; occ.builtKey = ""; }
-            if (occ.builtKey !== windowKey) { occ.built = DV.occupancy.build(m, { from: w.t0, to: w.t1, cache: occ.cache }); occ.builtKey = windowKey; }
-            var v = DV.occupancy.view(occ.built, { cursor: c, area: q.area });
+            if (occ.builtKey !== windowKey) { occ.built = DV.occupancy.build(m, Object.assign({ from: w.t0, to: w.t1, cache: occ.cache }, occOptions)); occ.builtKey = windowKey; }
+            var v = DV.occupancy.view(occ.built, { cursor: c, area: q.area, from: w.t0, to: w.t1 });
             v.history = wantHistory ? occ.built.history(w.t0, w.t1, 240) : null;
             resolve(v);
           }, 0);
@@ -1017,7 +1020,9 @@
         if (state.occArea) state.occArea = { x: state.occArea.x, z: state.occArea.z, r: r };
         renderSlow();
       },
-      onFocus: function (x, z) { map.centerWorld(x, z, Math.max(map.view().scale, 4)); }
+      onFocus: function (x, z) { map.centerWorld(x, z, Math.max(map.view().scale, 4)); },
+      delaySec: state.occDelay || 0,
+      onDelay: function (sec) { state.occDelay = sec || 0; renderSlow(); }
     };
   }
 

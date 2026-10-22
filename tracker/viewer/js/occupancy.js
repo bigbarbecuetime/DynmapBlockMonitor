@@ -69,7 +69,9 @@ window.DV = window.DV || {};
     delayCands: [5000, 15000, 30000, 50000, 80000, 120000, 180000, 270000, 400000, 600000, 900000],
     delayBlockMs: 120000, // render time per delay estimate
     delayJitter: 0.3,     // log spread of the delay around a candidate
-    delayDrift: 0.1,      // chance per block the queue moves one candidate up or down
+    delayDrift: 0.03,     // chance per block the queue moves one candidate up or down
+    delayFromJoins: false, // centre the delay prior on the run's join lags (see joinLagMs; off: a join's first render
+                           // also waits for the first random tick, so it read 68 s where edits measured 20-47 s)
     lb: 2e-5, lq: 0.004, lr: 0.002, lt: 0.0002, le: 0.8, le1: 0.1,
     tailRings: 3,       // rings beyond the fringe that still render a little (lt): chunk loads past the box, neighbour tiles
     lrRatio: 0.4,       // fringe rate as a fraction of lq (0: fit freely)
@@ -82,6 +84,7 @@ window.DV = window.DV || {};
     // motion mixture per step: [radius in chunks, share of the visible mass]
     move: [[0, 0.50], [1, 0.30], [5, 0.15], [24, 0.05]],
     teleport: 0.001,    // visible -> anywhere visible
+    firstTeleport: 1e-9, // ... in the first (joint) sweep
     enter: 0.004,       // visible -> hidden at the same chunk
     exit: 0.06,         // hidden -> visible near the hidden position
     hiddenSpread: 24,   // chunks per step the hidden layer diffuses (nether walking is 8x)
@@ -444,9 +447,39 @@ window.DV = window.DV || {};
     if (carry) carry.forEach(function (c) { for (var k = 0; k < c.cells.length; k += 3) if (c.cells[k + 2] > 1e-3) chunks.push(c.cells[k], c.cells[k + 1]); });
     var pad = RT + o.margin, sp = makeSpace(chunks, pad, 2 * pad), N = sp.N;
 
+    /* Where the queue starts from. A join into quiet ground is a clean
+       measurement of the delay: the first render that appears in an area
+       nothing rendered in for the last five minutes, after somebody joined,
+       is that player's first tick plus the queue. The median over the run's
+       joins becomes the prior's centre (the test bed measured ~33 s on one run
+       and ~62 s on others, and a fixed centre suited neither); without any,
+       delayMedianMs. The per-block EM then follows the queue from there. */
+    function joinLagMs() {
+      var lags = [], cell = 2 * R;
+      sessions.forEach(function (ss) {
+        if (ss.startMs < seg.runStart - step || ss.startMs > seg.runEnd) return;
+        var before = new Set(), j;
+        for (j = 0; j < picked.length; j++) {
+          var tb = picked[j];
+          if (tb.renderMs >= ss.startMs - 300000 && tb.renderMs < ss.startMs) before.add(Math.floor(tb.cx / cell) + "," + Math.floor(tb.cz / cell));
+        }
+        for (j = 0; j < picked.length; j++) {
+          var ta = picked[j];
+          if (ta.renderMs < ss.startMs) continue;
+          if (ta.renderMs > ss.startMs + 180000) break;
+          var gx = Math.floor(ta.cx / cell), gz = Math.floor(ta.cz / cell), seen = false;
+          for (var dx = -1; dx <= 1 && !seen; dx++) for (var dz = -1; dz <= 1; dz++) if (before.has((gx + dx) + "," + (gz + dz))) { seen = true; break; }
+          if (!seen) { lags.push(ta.renderMs - ss.startMs); break; }
+        }
+      });
+      if (!lags.length) return o.delayMedianMs;
+      lags.sort(function (a, b) { return a - b; });
+      return Math.max(15000, Math.min(120000, lags[lags.length >> 1]));
+    }
+    var priorMedian = o.delayFromJoins && o.delayEM ? joinLagMs() : o.delayMedianMs;
     var nB = Math.ceil((T * step + maxD) / blockMs) + 1, Wd = [], prior = new Float64Array(nC);
     for (var j0 = 0; j0 < nC; j0++) {
-      var lw = Math.log(cands[j0] / o.delayMedianMs) / o.delaySigma;
+      var lw = Math.log(cands[j0] / priorMedian) / o.delaySigma;
       prior[j0] = Math.exp(-lw * lw / 2);
     }
     (function () { var z = 0; for (var j1 = 0; j1 < nC; j1++) z += prior[j1]; for (j1 = 0; j1 < nC; j1++) prior[j1] /= z; })();
@@ -719,7 +752,7 @@ window.DV = window.DV || {};
         G0[k] = ob * Math.log(hitProb(hIn + we) / pIn) + nb * G0[k];
         G1[k] = ob * Math.log(hitProb(hIn + we1) / pIn) + nb * G1[k];
       }
-      var out = new Float32Array(N);
+      var out = llrBuf;   // used at once by update(), so one buffer serves every call
       tickSum(Fin, R, tmpA);
       for (k = 0; k < N; k++) out[k] = tmpA[k] - rates.lq * missIn[k] - rates.lr * missRing[k] - rates.lt * missTail[k];
       tickSum(Fring, R + 1, tmpA); tickSum(Fring, R, tmpB);
@@ -745,14 +778,12 @@ window.DV = window.DV || {};
       }
       return out;
     }
-    /* Likelihood factors for one step, scaled by the best LLR among states the
-       prior can actually be in (hidden has LLR 0). Scaling by the global best
-       instead underflows everything when the evidence peaks somewhere the chain
-       cannot reach. Exponents are capped so unreachable cells cannot overflow. */
-    function factors(l, shift, e) {
-      for (var k = 0; k < N; k++) { var a = l[k] - shift; e[k] = Math.exp(a > 200 ? 200 : a); }
-      return e;
-    }
+    /* Likelihood factors for one step are scaled by the best LLR among states
+       the prior can actually be in (hidden has LLR 0). Scaling by the global
+       best instead underflows everything when the evidence peaks somewhere the
+       chain cannot reach. Exponents are capped so unreachable cells cannot
+       overflow. */
+    var llrBuf = new Float32Array(N);
     function shiftFor(l, v) {
       var vmax = 0, k;
       for (k = 0; k < N; k++) if (v[k] > vmax) vmax = v[k];
@@ -819,15 +850,17 @@ window.DV = window.DV || {};
     // Multiply in step st's evidence (others already in uIn..vt) and normalise.
     // Returns the step's log-likelihood (log of the predicted probability of
     // the evidence), which scores a whole fit.
-    var fac = new Float64Array(N);
     function update(p, st, v, h, ev) {
       var k, z0 = sum(v) + sum(h), sh = 0;
       if (p.emit[st]) {
         var l = evidence(st), eh;
         sh = shiftFor(l, v); eh = Math.exp(-sh);
-        factors(l, sh, fac);
-        ev[st] = { llr: l, shift: sh };
-        for (k = 0; k < N; k++) { v[k] *= fac[k]; h[k] *= eh; }
+        // The factors are kept for the backward pass rather than recomputed
+        // there (Float32: exponents capped at 80).
+        var f32f = new Float32Array(N);
+        for (k = 0; k < N; k++) { var a = l[k] - sh; f32f[k] = Math.exp(a > 80 ? 80 : a); }
+        ev[st] = { fac: f32f, shift: sh };
+        for (k = 0; k < N; k++) { v[k] *= f32f[k]; h[k] *= eh; }
       }
       var z = sum(v) + sum(h);
       for (k = 0; k < N; k++) { v[k] /= z; h[k] /= z; }
@@ -956,7 +989,7 @@ window.DV = window.DV || {};
     function backward(pi, f) {
       var p = names[pi], st, k, first = f.first, last = f.last, aV = f.aV, aH = f.aH, ev = f.ev;
       var bV = new Float64Array(N).fill(1), bH = new Float64Array(N).fill(1);
-      var wv = new Float64Array(N), wh = new Float64Array(N);
+      var wv = new Float64Array(N), wh = new Float64Array(N), sV = new Float64Array(N), sH = new Float64Array(N);
       for (st = last; st >= first; st--) {
         var gv = new Float32Array(N), gtot = 0, ghid = 0;
         for (k = 0; k < N; k++) { var a = aV[st][k] * bV[k], b = aH[st][k] * bH[k]; gv[k] = a; gtot += a + b; ghid += b; }
@@ -971,17 +1004,17 @@ window.DV = window.DV || {};
         if (st === first) break;
         var e2 = ev[st];
         if (e2) {
-          factors(e2.llr, e2.shift, fac);
-          var fh = Math.exp(-e2.shift);
-          for (k = 0; k < N; k++) { wv[k] = bV[k] * fac[k]; wh[k] = bH[k] * fh; }
+          var ff = e2.fac, fh = Math.exp(-e2.shift);
+          for (k = 0; k < N; k++) { wv[k] = bV[k] * ff[k]; wh[k] = bH[k] * fh; }
         } else { wv.set(bV); wh.set(bH); }
-        var ov = new Float64Array(N), oh = new Float64Array(N), op2 = opAt(p, st);
+        // Ping-pong the two message buffers instead of allocating per step.
+        var ov = sV, oh = sH, op2 = opAt(p, st);
         if (op2 === "move") transitionT(wv, wh, ov, oh);
         else if (op2 === "relogin") reloginT(wv, wh, ov, oh);
         else { ov.set(wv); oh.set(wh); }
         var zb = 0; for (k = 0; k < N; k++) zb += ov[k] + oh[k];
         for (k = 0; k < N; k++) { ov[k] /= zb; oh[k] /= zb; }
-        bV = ov; bH = oh;
+        sV = bV; sH = bH; bV = ov; bH = oh;
       }
     }
 
@@ -1095,7 +1128,7 @@ window.DV = window.DV || {};
       resetDelay(); buildHits(); refreshRates();
       names.forEach(function (p) { p.post = new Array(T); p.hidden = new Float32Array(T); p.hiddenPost = null; p.ll = 0; });
       for (var sw = 0; sw < o.sweeps; sw++) {
-        teleport = sw === 0 ? 1e-9 : o.teleport;
+        teleport = sw === 0 ? o.firstTeleport : o.teleport;
         tauNow = o.tau * (o.anneal && o.anneal[sw] !== undefined ? o.anneal[sw] : 1);
         coupleNow = sw === 0 ? 1 : o.couple;
         if (sw === 0) start(); else { order.forEach(smooth); rebuildCoverage(); }
@@ -1219,7 +1252,7 @@ window.DV = window.DV || {};
 
     return {
       t0: t0, stepMs: step, T: T, space: sp, coreStart: seg.coreStart, coreEnd: seg.coreEnd,
-      rates: rates, hits: hitsByStep, ident: ident, ratio: ratio, start: best ? best.start : "forward",
+      rates: rates, hits: hitsByStep, ident: ident, ratio: ratio, start: best ? best.start : "forward", priorDelayMs: priorMedian,
       // Most probable queue delay per block of render time, for inspection.
       delays: Wd.map(function (w, b) { var bj = 0; for (var j = 1; j < nC; j++) if (w[j] > w[bj]) bj = j; return [t0 + b * blockMs, cands[bj], +w[bj].toFixed(2)]; }),
       players: names.map(function (p) {
@@ -1417,6 +1450,16 @@ window.DV = window.DV || {};
         var at = locate(ms), pi = at ? find(at, name) : -1;
         return pi < 0 ? null : nameHidden(at.ep, pi, at.st);
       },
+      /** The queue delay the model settled on, per block of render time: [[blockStartMs, delayMs, weight], ...]. */
+      delays: function (from, to) {
+        var out = [];
+        runs.forEach(function (r) {
+          (r.delays || []).forEach(function (d) {
+            if (d[0] + o.delayBlockMs > from && d[0] < to && d[0] >= r.coreStart - o.delayBlockMs && d[0] < r.coreEnd) out.push(d);
+          });
+        });
+        return out.sort(function (a, b) { return a[0] - b[0]; });
+      },
       /* Per name over [from, to]: the time-averaged distribution (the trail the
          map paints -- where they probably were, weighted by how sure we were)
          and, per step, how concentrated the belief was and how much of it was
@@ -1471,8 +1514,12 @@ window.DV = window.DV || {};
       return { name: name, cells: c.cells, hidden: c.hidden, x: e.x, z: e.z,
                near32: occ.massNear(name, q.cursor, e.x, e.z, 32), near64: occ.massNear(name, q.cursor, e.x, e.z, 64) };
     });
+    var dFrom = q.from !== undefined ? q.from : q.cursor - 1800000, dTo = q.to !== undefined ? q.to : q.cursor + 1800000;
+    var delays = occ.delays(dFrom, dTo), dNow = null;
+    delays.forEach(function (d) { if (d[0] <= q.cursor) dNow = d; });
     return {
       cursor: q.cursor, stepMs: occ.options.stepMs, now: now,
+      delay: { auto: occ.options.delayEM, nowMs: dNow ? dNow[1] : null, series: delays, fixedMs: occ.options.delayEM ? null : occ.options.delayMedianMs },
       history: q.history ? occ.history(q.from, Math.min(q.to, q.cursor + 1), q.maxSteps) : null,
       area: q.area ? { x: q.area.x, z: q.area.z, r: q.area.r, ranked: occ.rank(q.cursor, q.area.x, q.area.z, q.area.r) } : null
     };

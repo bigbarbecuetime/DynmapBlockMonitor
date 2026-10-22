@@ -36,7 +36,8 @@ function main() {
     console.log(`\n${JSON.stringify(t)}  MEAN prec32 ${mean("precision32")}%  found64 ${mean("found64")}%  missed ${mean("missed64")}%  ranked ${mean("rankedRecall")}%  ECE ${(rows.reduce((s, r) => s + r[1].ece, 0) / rows.length).toFixed(3)}`);
     for (const [name, r] of rows) {
       console.log(`  ${name.padEnd(40)} prec32 ${String(r.precision32).padStart(5)}  found64 ${String(r.found64).padStart(5)}  missed ${String(r.missed64).padStart(5)}  ranked ${String(r.rankedRecall).padStart(5)}  ECE ${r.ece}  nether ${r.netherAsHidden === null ? "-" : r.netherAsHidden}` +
-        (r.afterJump ? `  afterJump ${r.afterJump.found64}/${r.afterJump.precision32}` : ""));
+        (r.afterJump ? `  afterJump ${r.afterJump.found64}/${r.afterJump.precision32}` : "") +
+        `  still ${r.still.prec}/${r.still.found} (n ${r.still.n})  moving ${r.moving.n ? r.moving.prec + "/" + r.moving.found : "-"} (n ${r.moving.n})`);
     }
   }
 }

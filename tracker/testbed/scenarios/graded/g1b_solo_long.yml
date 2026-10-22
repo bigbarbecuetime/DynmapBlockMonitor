@@ -1,0 +1,26 @@
+# Level 1, longer: one player for 25 minutes in a more ordinary rhythm --
+# mostly working at three spots, with walks and one sprint between them --
+# so the stationary and the moving regimes both get enough samples to score.
+durationSec: 1500
+pregenRadius: 12
+warmupSec: 180
+actors:
+  alpha:
+    name: Alpha
+    joinSec: 0
+    leaveSec: 1500
+    startX: -1200
+    startZ: 900
+    legs:
+      - {type: build, sec: 150, period: 4}
+      - {type: stand, sec: 90}
+      - {type: mine, sec: 150, period: 5}
+      - {type: walk, x: -1200, z: 1250}
+      - {type: build, sec: 180, period: 4}
+      - {type: stand, sec: 120}
+      - {type: mine, sec: 120, period: 4}
+      - {type: sprint, x: -900, z: 1250}
+      - {type: build, sec: 150, period: 4}
+      - {type: stand, sec: 60}
+      - {type: walk, x: -1200, z: 900}
+      - {type: mine, sec: 200, period: 4}

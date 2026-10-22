@@ -90,6 +90,17 @@ missed, in %:
 | g9 portals, quiet | 22 / 32 / 68 | 75 / 79 / 2 | after an exit: 77% found; short trips from a quiet base read as "still there" |
 | p263 crowd (5 real clients) | 0 / 0 / 100 | 28 / 86 / 3 | ECE 0.04 |
 
+**Still vs moving.** `score_occupancy.js` also reports samples where the player
+stands, mines or builds ("still") apart from walking and sprinting ("moving").
+On g1 still samples are 93 / 93 (within 32 / found within 64), moving ones
+10 / 30. That is the signal, not the tuning: walking covers 130 blocks per 30 s
+step, a render lands 0-60 s after its tick (Dynmap batches a tile's updates,
+and a backlog adds minutes), and even an idealised estimator -- the centre of
+the renders' extent with the delay window chosen from the truth -- puts only
+1-2 of g1's 10 walking samples within 32 blocks. The render delay is
+estimated per two minutes of render time and shown in the viewer's "Who is
+where" panel, where it can be pinned by hand.
+
 Two capture hazards found the hard way: pre-generating ground with Dynmap
 paused still QUEUES every generated chunk (the plugin now purges the queue
 before anybody joins), and some ground renders so much (the base at 1500, 1500)

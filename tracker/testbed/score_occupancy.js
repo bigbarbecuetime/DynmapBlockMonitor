@@ -163,6 +163,14 @@ function scoreRun(DV, runDir, opts) {
     netherAsHidden: c.hidN ? pct(c.hidRight, c.hidN) : null, netherSamples: c.hidN,
     afterJump: c.jumpN ? { samples: c.jumpN, found64: pct(c.jumpFound, c.jumpN), precision32: pct(c.jumpPrec, c.jumpN) } : null,
     byActivity: Object.fromEntries(Object.entries(c.byAct).map(([k, v]) => [k, { n: v.n, prec: pct(v.prec, v.n), found: pct(v.found, v.n) }])),
+    /* Moving players are a different regime: walking covers 130 blocks per
+       30 s step and a render lands 0-60 s after its tick, so the same render
+       is consistent with places 100+ blocks apart. Reported apart so a change
+       to either regime is visible. */
+    still: (() => { const s = Object.entries(c.byAct).filter(([k]) => !/walk|sprint|run|teleport|nether/.test(k)).map(([, v]) => v);
+      const n = s.reduce((a, v) => a + v.n, 0); return { n, prec: pct(s.reduce((a, v) => a + v.prec, 0), n), found: pct(s.reduce((a, v) => a + v.found, 0), n) }; })(),
+    moving: (() => { const s = Object.entries(c.byAct).filter(([k]) => /walk|sprint|run/.test(k)).map(([, v]) => v);
+      const n = s.reduce((a, v) => a + v.n, 0); return { n, prec: pct(s.reduce((a, v) => a + v.prec, 0), n), found: pct(s.reduce((a, v) => a + v.found, 0), n) }; })(),
     perPlayer: Object.fromEntries(Object.entries(c.perPlayer).map(([k, v]) => [k, { n: v.n, prec: pct(v.prec, v.n), found: pct(v.found, v.n), missed: pct(v.missed, v.n) }])),
     rates: occ.episodes ? occ.episodes.map(e => e.rates) : undefined,
     buildSec

@@ -95,15 +95,16 @@ self.onmessage = async function (ev) {
          start), cached per data version; a cursor move is just a query. */
       var om = fullModel(p.modelOptions);
       if (dataset.occVersion !== dataset.modelVersion) { dataset.occCache = {}; dataset.occVersion = dataset.modelVersion; dataset.occKey = null; dataset.occHistoryKey = null; }
-      var okey = p.from + ":" + p.to;
+      // occOptions: the reviewer's render-delay choice (automatic, or pinned).
+      var okey = p.from + ":" + p.to + ":" + JSON.stringify(p.occOptions || {});
       if (dataset.occKey !== okey) {
-        dataset.occ = DV.occupancy.build(om, {from: p.from, to: p.to, cache: dataset.occCache});
-        dataset.occKey = okey; dataset.occHistory = null;
+        dataset.occ = DV.occupancy.build(om, Object.assign({from: p.from, to: p.to, cache: dataset.occCache}, p.occOptions || {}));
+        dataset.occKey = okey; dataset.occHistory = null; dataset.occHistoryKey = null;
       }
       // The trail and strips change with the window, not the cursor: computed once per window.
-      var hkey = p.from + ":" + p.to;
+      var hkey = okey;
       if (p.history && dataset.occHistoryKey !== hkey) { dataset.occHistory = dataset.occ.history(p.from, p.to, p.maxSteps); dataset.occHistoryKey = hkey; }
-      result = DV.occupancy.view(dataset.occ, {cursor: p.cursor, area: p.area, minP: p.minP});
+      result = DV.occupancy.view(dataset.occ, {cursor: p.cursor, area: p.area, minP: p.minP, from: p.from, to: p.to});
       result.history = p.history ? dataset.occHistory : null;
     } else if (msg.kind === "model") {
       result = DV.compute.modelData(DV.model.build(p.chunks, p.players, p.options));
