@@ -35,14 +35,16 @@ const TESTBED = __dirname;
 const VIEWER = path.resolve(TESTBED, "..", "viewer", "js");
 const R_AREA = 64, R_POINT = 32;
 
+/* The viewer's scripts, each wrapped in a function of `window` and run in this
+   context. Not in a vm.createContext sandbox: there every global lookup (Math,
+   Float64Array...) goes through the sandbox's interceptors, which made
+   occupancy.js 12x slower than in a browser (1.1 s vs 13.3 s on one build). */
 function loadPipeline() {
-  const ctx = { window: {}, console };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
+  const window = {};
   for (const f of ["csv.js", "model.js", "infer.js", "timeline.js", "occupancy.js"]) {
-    vm.runInContext(fs.readFileSync(path.join(VIEWER, f), "utf8"), ctx, { filename: f });
+    vm.runInThisContext("(function (window) {" + fs.readFileSync(path.join(VIEWER, f), "utf8") + "\n})", { filename: f })(window);
   }
-  return ctx.window.DV;
+  return window.DV;
 }
 
 function buildModel(DV, dataDir) {

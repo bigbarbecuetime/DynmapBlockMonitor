@@ -664,11 +664,15 @@ window.DV = window.DV || {};
         boxQuery(P0.s, w, h, R, P0.a); boxQuery(P0.s, w, h, R + 1, P0.bb); boxQuery(P0.s, w, h, RT, P0.c); boxQuery(P0.s, w, h, 1, P0.d);
         for (z = 0; z < h; z++) for (x = 0; x < w; x++) {
           l = z * w + x; k = b.off + (wd.z0 + z) * b.W + wd.x0 + x;
+          // Nothing under 1e-30 is added, so the Float32 sums never hold subnormals (see f32).
+          if (P0.c[l] < 1e-30) continue;
           var cin = Math.min(0.999, P0.a[l]), crg = Math.max(0, Math.min(0.999, P0.bb[l]) - cin);
-          if (cin > 0) ci[k] += sign * log1m(cin);
-          if (cin + crg > 0) ca[k] += sign * Math.max(-6.907755, log1m(cin + crg));   // log(1e-3)
-          c0[k] += sign * P0.p[l]; c1[k] += sign * Math.max(0, P0.d[l] - P0.p[l]);
-          ct[k] += sign * Math.max(0, Math.min(1, P0.c[l]) - Math.min(1, P0.bb[l]));
+          if (cin > 1e-30) ci[k] += sign * log1m(cin);
+          if (cin + crg > 1e-30) ca[k] += sign * Math.max(-6.907755, log1m(cin + crg));   // log(1e-3)
+          if (P0.p[l] > 1e-30) c0[k] += sign * P0.p[l];
+          var e1v = P0.d[l] - P0.p[l], tv = Math.min(1, P0.c[l]) - Math.min(1, P0.bb[l]);
+          if (e1v > 1e-30) c1[k] += sign * e1v;
+          if (tv > 1e-30) ct[k] += sign * tv;
         }
         var r = dr[wd.bi];
         if (!r) dr[wd.bi] = { x0: wd.x0, z0: wd.z0, x1: wd.x1, z1: wd.z1 };
@@ -970,7 +974,15 @@ window.DV = window.DV || {};
       for (k = 0; k < N; k++) h[k] /= z;
       return p.emit[st] ? Math.log(z / z0) + sh : 0;
     }
-    function f32(a) { return Float32Array.from(a); }
+    /* Stored beliefs are Float32. Below ~1e-38 a float32 is subnormal, and
+       every read of one costs the CPU ~100 cycles: a live build spent 80% of
+       its time reading the far tails of beliefs. Probabilities under 1e-30
+       are stored as zero. */
+    function f32(a) {
+      var out = new Float32Array(a.length);
+      for (var k = 0; k < a.length; k++) out[k] = a[k] < 1e-30 ? 0 : a[k];
+      return out;
+    }
 
     /* JOINT FORWARD FILTER, the first sweep. Every chain steps through time
        together; at each step the evidence a chain sees is explained by the
@@ -1101,7 +1113,7 @@ window.DV = window.DV || {};
         var gv = new Float32Array(N), gtot = 0, ghid = 0, av = aV[st], ah = aH[st];
         for (k = 0; k < N; k++) { var b = ah[k] * bH[k]; gtot += b; ghid += b; }
         for (var l = 0; l < L; l++) for (k = 0; k < N; k++) { var a = av[l * N + k] * bV[l * N + k]; gv[k] += a; gtot += a; }
-        for (k = 0; k < N; k++) gv[k] /= gtot;
+        for (k = 0; k < N; k++) { var g1 = gv[k] / gtot; gv[k] = g1 < 1e-30 ? 0 : g1; }   // no float32 subnormals (see f32)
         p.post[st] = gv; p.hidden[st] = ghid / gtot;
         // The hidden layer's spread, kept for handing to the next segment.
         if (st === last || p.keepHiddenAt === st) {
