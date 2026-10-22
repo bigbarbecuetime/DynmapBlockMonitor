@@ -965,7 +965,8 @@
      and cached; the window's trail is fetched when the window changes and the
      cursor's beliefs (and the picked area's ranking) when the cursor moves.
      In history mode the worker holds the model and does the work. */
-  var occ = { key: "", windowKey: "", inflight: false, again: false, history: null, view: null, cache: null, cacheModel: null, built: null, builtKey: "" };
+  var LIVE_OCC_MS = 30000;
+  var occ = { key: "", windowKey: "", inflight: false, again: false, history: null, view: null, cache: null, cacheModel: null, built: null, builtKey: "", builtOpt: "", builtAt: 0, timer: null };
   function renderOccupancy(m, w, c) {
     if (!map.get("showOccupancy")) {
       if (occ.view || occ.key) { occ.key = ""; occ.windowKey = ""; occ.view = null; map.setOccupancy(null); }
@@ -978,6 +979,16 @@
     var occOptions = state.occDelay ? { delayEM: false, delayMedianMs: state.occDelay * 1000, delaySigma: 0.35 } : {};
     var dataKey = [m.tiles.length, m.snapshots.length, Math.floor(m.bounds.maxMs / 60000), state.historyReady ? "h" : "m", state.occDelay || "auto"].join("|");
     var windowKey = dataKey + "|" + w.t0 + "|" + w.t1;
+    /* Live mode builds on the main thread and every poll brings new data, so
+       a build there (about a second on a fresh tail, growing through a
+       session) is redone at most once per LIVE_OCC_MS; in between the last
+       build answers the cursor and the picked area. A different render-delay
+       choice still rebuilds at once. */
+    var mainThread = !(state.historyReady && compute), optKey = JSON.stringify(occOptions);
+    if (mainThread && occ.built && occ.builtKey !== windowKey && occ.builtOpt === optKey && Date.now() - occ.builtAt < LIVE_OCC_MS) {
+      if (!occ.timer) occ.timer = setTimeout(function () { occ.timer = null; occ.key = ""; renderSlow(); }, LIVE_OCC_MS - (Date.now() - occ.builtAt));
+      windowKey = occ.builtKey;
+    }
     var key = windowKey + "|" + Math.floor(c / 10000) + "|" + JSON.stringify(state.occArea || null);
     if (key === occ.key) return;
     occ.key = key;
@@ -990,8 +1001,11 @@
       : new Promise(function (resolve) {
           // Main thread (no worker, or not in history mode): yield a frame first.
           setTimeout(function () {
-            if (occ.cacheModel !== m) { occ.cacheModel = m; occ.cache = {}; occ.builtKey = ""; }
-            if (occ.builtKey !== windowKey) { occ.built = DV.occupancy.build(m, Object.assign({ from: w.t0, to: w.t1, cache: occ.cache }, occOptions)); occ.builtKey = windowKey; }
+            if (occ.builtKey !== windowKey) {
+              if (occ.cacheModel !== m) { occ.cacheModel = m; occ.cache = {}; }
+              occ.built = DV.occupancy.build(m, Object.assign({ from: w.t0, to: w.t1, cache: occ.cache }, occOptions));
+              occ.builtKey = windowKey; occ.builtOpt = optKey; occ.builtAt = Date.now();
+            }
             var v = DV.occupancy.view(occ.built, { cursor: c, area: q.area, from: w.t0, to: w.t1 });
             v.history = wantHistory ? occ.built.history(w.t0, w.t1, 240) : null;
             resolve(v);
