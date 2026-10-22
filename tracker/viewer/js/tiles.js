@@ -85,6 +85,7 @@ window.DV = window.DV || {};
       trackFilter: "",          // show only tracks for this player (substring, case-insensitive)
       selectedTrack: null,      // id of the track whose details are open
       showTracks: false,        // inferred player tracks (see infer.js)
+      showOccupancy: false,     // per-player probability maps (see occupancy.js)
       showPortals: false,       // public nether portals + highway (the Nelt)
       political: null,          // {date, tiles:Set} historical political map beneath
       // view: grid units (gx = tx, gy = -tz) at centre, plus px-per-tile
@@ -102,6 +103,7 @@ window.DV = window.DV || {};
     var markers = null;             // Dynmap's marker layer, once fetched
     var tracks = null;              // inferred player tracks, if built
     var trackEvents = null;         // teleports / nether crossings between them
+    var occView = null;             // occupancy.js view: distributions at the cursor + window trails
     var portals = null, highways = null;
     var politicalDrawn = 0, politicalLodUsed = -1;
     var suppressedImages = false;
@@ -456,6 +458,7 @@ window.DV = window.DV || {};
       }
 
       /* --- inferred tracks, then server-published markers ---------------- */
+      drawOccupancy();
       drawTracks();
       drawTrackEvents();
       drawRegions();
@@ -743,6 +746,74 @@ window.DV = window.DV || {};
             (age > 90000 ? "  · " + M.fmtDur(age) + " ago" : "");
           ctx.fillText(label, last.x, last.y - 8);
         }
+      }
+      ctx.restore();
+    }
+
+    /* ------------------------------------------------- occupancy layer ---- */
+
+    /* Where each name probably is, drawn as probability rather than as a line.
+       Every chunk a name could be in is filled in that name's colour with an
+       opacity that grows with the probability, so a sure belief is a bright
+       patch and a diffuse one a faint wash -- the uncertainty is the picture.
+       Beneath it, fainter, the window's TRAIL: each chunk's probability
+       averaged over the window, i.e. where they probably spent it. A single
+       line through the most likely points would hide exactly the variable
+       certainty this is meant to show. */
+    function drawOccupancy() {
+      if (!occView || !state.showOccupancy) return;
+      var cs = getComputedStyle(canvas), filter = (state.trackFilter || "").toLowerCase();
+      function cellPath(cx, cz) {
+        var a = worldToScreen(cx * 16, cz * 16, 64), b = worldToScreen(cx * 16 + 16, cz * 16, 64);
+        var c = worldToScreen(cx * 16 + 16, cz * 16 + 16, 64), d = worldToScreen(cx * 16, cz * 16 + 16, 64);
+        if (Math.max(a.x, b.x, c.x, d.x) < 0 || Math.min(a.x, b.x, c.x, d.x) > state.w ||
+            Math.max(a.y, b.y, c.y, d.y) < 0 || Math.min(a.y, b.y, c.y, d.y) > state.h) return false;
+        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.lineTo(d.x, d.y); ctx.closePath();
+        return true;
+      }
+      function shown(name) { return !filter || name.toLowerCase().indexOf(filter) >= 0; }
+      ctx.save();
+      (occView.history || []).forEach(function (h) {
+        if (!shown(h.name)) return;
+        ctx.fillStyle = playerColour(h.name, cs);
+        for (var i = 0; i < h.cells.length; i += 3) {
+          var a = Math.min(0.45, Math.sqrt(h.cells[i + 2]) * 0.9);
+          if (a < 0.03 || !cellPath(h.cells[i], h.cells[i + 1])) continue;
+          ctx.globalAlpha = a; ctx.fill();
+        }
+      });
+      (occView.now || []).forEach(function (n) {
+        if (!shown(n.name)) return;
+        var col = playerColour(n.name, cs);
+        ctx.fillStyle = col;
+        for (var i = 0; i < n.cells.length; i += 3) {
+          var a = Math.min(0.85, Math.sqrt(n.cells[i + 2]) * 1.4);
+          if (a < 0.04 || !cellPath(n.cells[i], n.cells[i + 1])) continue;
+          ctx.globalAlpha = a; ctx.fill();
+        }
+      });
+      // Labels last, so no name's cells cover another's label.
+      ctx.globalAlpha = 1;
+      ctx.font = "11px system-ui, -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      (occView.now || []).forEach(function (n) {
+        if (!shown(n.name)) return;
+        var col = playerColour(n.name, cs), q = worldToScreen(n.x, n.z, 64), e = worldToScreen(n.x + 32, n.z, 64);
+        var rpx = Math.hypot(e.x - q.x, e.y - q.y);
+        ctx.strokeStyle = col; ctx.lineWidth = 2;
+        if (rpx > 3) { ctx.beginPath(); ctx.arc(q.x, q.y, rpx, 0, 6.2832); ctx.stroke(); }
+        if (state.scale < 0.8) return;
+        var label = n.name + " " + Math.round(100 * n.near32) + "%" +
+          (n.hidden >= 0.15 ? " · elsewhere " + Math.round(100 * n.hidden) + "%" : "");
+        var w = ctx.measureText(label).width + 8, y = q.y - Math.max(rpx, 4) - 6;
+        ctx.fillStyle = pal.surface1; ctx.globalAlpha = 0.85; ctx.fillRect(q.x - w / 2, y - 12, w, 15); ctx.globalAlpha = 1;
+        ctx.fillStyle = pal.text1; ctx.fillText(label, q.x, y);
+      });
+      // The area whose ranked list is open, if any.
+      if (occView.area) {
+        var c0 = worldToScreen(occView.area.x, occView.area.z, 64), c1 = worldToScreen(occView.area.x + occView.area.r, occView.area.z, 64);
+        ctx.strokeStyle = pal.text1; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
+        ctx.beginPath(); ctx.arc(c0.x, c0.y, Math.hypot(c1.x - c0.x, c1.y - c0.y), 0, 6.2832); ctx.stroke(); ctx.setLineDash([]);
       }
       ctx.restore();
     }
@@ -1421,6 +1492,12 @@ window.DV = window.DV || {};
         registerPlayers(state.model && state.model.globalPlayerNames || names);
         invalidate();
       },
+      setOccupancy: function (v) {
+        occView = v;
+        if (!hueCount) registerPlayers(state.model && state.model.globalPlayerNames || (v && v.now || []).map(function (n) { return n.name; }));
+        invalidate();
+      },
+      playerColour: function (name) { return playerColour(name, getComputedStyle(canvas)); },
       trackHue: trackHue,
       /* Nearest track to a world point, for click-to-inspect. Threshold scales
          with zoom so the target stays roughly finger-sized on screen. */

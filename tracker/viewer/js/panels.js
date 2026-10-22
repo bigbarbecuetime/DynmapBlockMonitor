@@ -990,7 +990,81 @@ window.DV = window.DV || {};
       'around a player, so the tiles lighting up are usually not the ones being walked over.</p>'));
   }
 
+  /* --------------------------------------------------- who is where ------- */
+
+  /* The occupancy read-out: who was likely in the picked area at the cursor,
+     as a ranked list of probabilities, and every online name's belief. These
+     are not shares of one thing: each name's number is that name's own
+     probability of being there, so a group of five lists all five near 1 and
+     a name the signal cannot place lists low everywhere. */
+  function renderOccupancy(root, v, ui) {
+    if (!v) { root.innerHTML = '<div class="empty">Turn on &ldquo;Player probabilities&rdquo; to see who was likely where.</div>'; return; }
+    function pct(p) { return p === null || p === undefined ? "&mdash;" : Math.round(100 * p) + "%"; }
+    function bar(p, col) {
+      return '<div style="height:8px;background:var(--surface-3,var(--border));border-radius:2px;min-width:60px">' +
+        '<div style="height:8px;width:' + Math.round(100 * Math.max(0, Math.min(1, p))) + '%;background:' + col + ';border-radius:2px"></div></div>';
+    }
+    function sw(name) { return '<span class="swatch" style="background:' + ui.colour(name) + '"></span>'; }
+    var parts = [];
+    if (v.area) {
+      parts.push('<div class="row row--wrap" style="padding:8px 12px 0"><span style="font-size:11.5px;color:var(--text-2)">Within</span>' +
+        [32, 64, 128, 256].map(function (r) {
+          return '<button class="btn" data-r="' + r + '"' + (r === v.area.r ? ' aria-pressed="true" style="font-weight:600"' : "") + ">" + r + "</button>";
+        }).join("") +
+        '<span style="font-size:11.5px;color:var(--text-2)">blocks of ' + Math.round(v.area.x) + ", " + Math.round(v.area.z) + " at " + M.fmtTime(v.cursor) + "</span></div>");
+      if (!v.area.ranked.length) parts.push('<div class="empty">Nobody online at the cursor.</div>');
+      else {
+        parts.push('<table class="tbl"><thead><tr><th>Player</th><th>Here</th><th class="num">P</th><th class="num">Elsewhere</th></tr></thead><tbody>' +
+          v.area.ranked.map(function (r) {
+            return "<tr><td>" + sw(r.name) + esc(r.name) + "</td><td>" + bar(r.p, ui.colour(r.name)) + '</td><td class="num">' + pct(r.p) +
+              '</td><td class="num">' + pct(r.hidden) + "</td></tr>";
+          }).join("") + "</tbody></table>");
+      }
+    } else {
+      parts.push('<p class="hint" style="margin:8px 12px">Click the map to rank who was likely in that area at the cursor.</p>');
+    }
+    var hist = new Map((v.history || []).map(function (h) { return [h.name, h]; }));
+    if (!v.now.length) parts.push('<div class="empty">Nobody online at the cursor.</div>');
+    else {
+      parts.push('<table class="tbl" style="margin-top:8px"><thead><tr><th>Online</th><th>Most likely at</th><th class="num">&plusmn;32</th>' +
+        '<th class="num">&plusmn;64</th><th class="num">Elsewhere</th></tr></thead><tbody>' +
+        v.now.map(function (n) {
+          var h = hist.get(n.name), strip = "";
+          if (h && h.strip.length) {
+            /* One bar per step of the window: height is how concentrated the
+               belief was (mass in the best 3x3 chunks), the grey cap how much of
+               it was in another dimension. Variable certainty over time, which a
+               line through the best points cannot show. */
+            var W = 220, Hh = 18, t0 = h.strip[0][0], t1 = h.strip[h.strip.length - 1][0], span = Math.max(1, t1 - t0), bw = Math.max(1, W / h.strip.length);
+            strip = '<svg width="' + W + '" height="' + Hh + '" style="display:block;margin-top:3px" role="img" aria-label="certainty over the window">' +
+              h.strip.map(function (s) {
+                var x = (s[0] - t0) / span * (W - bw), hv = Math.round(s[1] * (Hh - 2)), hh = Math.round(s[2] * (Hh - 2));
+                return '<rect x="' + x.toFixed(1) + '" y="' + (Hh - hv) + '" width="' + bw.toFixed(1) + '" height="' + hv + '" fill="' + ui.colour(n.name) + '"/>' +
+                  (hh ? '<rect x="' + x.toFixed(1) + '" y="0" width="' + bw.toFixed(1) + '" height="' + hh + '" fill="var(--text-3)" opacity="0.5"/>' : "");
+              }).join("") +
+              (v.cursor >= t0 && v.cursor <= t1 ? '<line x1="' + ((v.cursor - t0) / span * W).toFixed(1) + '" x2="' + ((v.cursor - t0) / span * W).toFixed(1) + '" y1="0" y2="' + Hh + '" stroke="var(--text-1)" stroke-width="1"/>' : "") +
+              "</svg>";
+          }
+          return '<tr data-x="' + Math.round(n.x) + '" data-z="' + Math.round(n.z) + '" style="cursor:pointer"><td>' + sw(n.name) + esc(n.name) + strip + "</td><td>" +
+            Math.round(n.x) + ", " + Math.round(n.z) + '</td><td class="num">' + pct(n.near32) + '</td><td class="num">' + pct(n.near64) +
+            '</td><td class="num">' + pct(n.hidden) + "</td></tr>";
+        }).join("") + "</tbody></table>");
+    }
+    parts.push('<p class="hint" style="margin:8px 12px">Each name&rsquo;s own probability, so a group lists everyone in it. ' +
+      'Bright map patches are sure, faint washes are not; the paler trail is the window averaged. ' +
+      '&ldquo;Elsewhere&rdquo; is another dimension (the map only shows the overworld). ' +
+      'Strip: certainty per step, grey = elsewhere.</p>');
+    root.innerHTML = parts.join("");
+    Array.prototype.forEach.call(root.querySelectorAll("button[data-r]"), function (b) {
+      b.addEventListener("click", function () { ui.onRadius(Number(b.getAttribute("data-r"))); });
+    });
+    Array.prototype.forEach.call(root.querySelectorAll("tr[data-x]"), function (tr) {
+      tr.addEventListener("click", function () { ui.onFocus(Number(tr.getAttribute("data-x")), Number(tr.getAttribute("data-z"))); });
+    });
+  }
+
   DV.panels = {
+    renderOccupancy: renderOccupancy,
     renderTrackDetail: renderTrackDetail,
     renderEventDetail: renderEventDetail,
     renderTracks: renderTracks,

@@ -148,9 +148,13 @@ def main():
         for w in ("world", "world_nether", "world_the_end"):
             shutil.rmtree(run / w, ignore_errors=True)
 
-    jar = HERE / "cache" / "PhantomTestbed.jar"
+    # The harness is compiled against one server's mappings, so a Purpur slot
+    # needs the Purpur build (build_plugin.py --server purpur).
+    server_info = run / "testbed-server.json"
+    purpur = server_info.exists() and '"purpur"' in server_info.read_text(encoding="utf-8")
+    jar = HERE / "cache" / ("PhantomTestbed-purpur.jar" if purpur else "PhantomTestbed.jar")
     if not jar.exists():
-        raise SystemExit("build the harness first: python build_plugin.py")
+        raise SystemExit(f"build the harness first: python build_plugin.py{' --server purpur' if purpur else ''}")
     shutil.copy2(jar, run / "plugins" / "PhantomTestbed.jar")
 
     log = (run / "server.log").open("w", encoding="utf-8", errors="replace")

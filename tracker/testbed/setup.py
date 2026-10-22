@@ -279,7 +279,10 @@ progressloginterval: 100
 parallelrendercnt: {render_threads}
 tiles-rendered-at-once: {tiles_at_once}
 usenormalthreadpriority: true
-saverestorepending: true
+# Off: scenarios run back to back on one world, and a restored queue replays
+# the previous run's unfinished renders into the next run's capture -- boxes
+# appearing at a base minutes before anybody joins there.
+saverestorepending: false
 save-pending-period: 900
 zoomoutperiod: 30
 initial-zoomout-validate: true

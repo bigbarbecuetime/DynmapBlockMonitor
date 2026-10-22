@@ -1,0 +1,38 @@
+# Level 5: three players far apart join within one status poll of each other,
+# so the joins cannot say who is where. Their leaves are minutes apart; when a
+# box goes dark at a leave, the smoother has to carry that name back through
+# the whole session.
+durationSec: 720
+pregenRadius: 12
+warmupSec: 180
+actors:
+  alpha:
+    name: Alpha
+    joinSec: 0
+    leaveSec: 360
+    startX: 300
+    startZ: 300
+    legs:
+      - {type: mine, sec: 150, period: 4}
+      - {type: walk, x: 500, z: 300}
+      - {type: build, sec: 200, period: 4}
+  bravo:
+    name: Bravo
+    joinSec: 4
+    leaveSec: 540
+    startX: -1200
+    startZ: 900
+    legs:
+      - {type: build, sec: 150, period: 4}
+      - {type: walk, x: -1200, z: 1150}
+      - {type: mine, sec: 300, period: 4}
+  charlie:
+    name: Charlie
+    joinSec: 7
+    leaveSec: 720
+    startX: 1500
+    startZ: -1100
+    legs:
+      - {type: mine, sec: 200, period: 4}
+      - {type: walk, x: 1500, z: -850}
+      - {type: build, sec: 400, period: 4}

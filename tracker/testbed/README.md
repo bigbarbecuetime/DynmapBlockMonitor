@@ -46,6 +46,56 @@ and a starved render queue would be measured as a slow tracker. `run.py` refuses
 to start when a port is taken, because otherwise the tracker silently polls the
 old server's Dynmap.
 
+## Graded scenarios and the occupancy score
+
+`scenarios/graded/` builds up in difficulty, so a change can be read level by
+level: `g1_solo`; `g2_two_apart`, `g3_three_apart`, `g4_five_apart` (staggered
+joins); `g5_close_joins` (three joins inside one status poll, separate leaves);
+`g6_together` (players inside one tick box, one leaving and coming back);
+`g7_pearls` (pearl hops and a stasis pull across the map); `g8_portals` and
+`g9_portals_quiet` (nether trips: the map only shows the overworld).
+
+```powershell
+python tracker/testbed/setup.py --name suite --server purpur --seed 20261022 --java "C:\Program Files\Java\jdk-26.0.1\bin\java.exe"
+python tracker/testbed/build_plugin.py --server purpur --jdk "C:\Program Files\Java\jdk-26.0.1"
+python -u tracker/testbed/run_graded.py --name suite --java "C:\Program Files\Java\jdk-26.0.1\bin\java.exe"
+node tracker/testbed/score_occupancy.js --run suite                 # the occupancy model
+node tracker/testbed/score_occupancy.js --run suite --model tracks  # the old track pipeline, same measures
+node tracker/testbed/sweep_occupancy.js --runs suite,p263 --try '{}' --try '{"couple":1}'
+```
+
+`score_occupancy.js` measures, every 30 s for every truth player: **prec32**
+(best point within 32 blocks), **found64** (P within 64 blocks of the truth
+>= 0.5), **missed** (that P < 0.1), **ranked** (of the k players really within
+64 blocks of a player, how many the model ranks top k there), **ECE** (are the
+probabilities calibrated), **nether** (P(elsewhere) >= 0.5 while in the nether)
+and **afterJump** (found/prec 30-180 s after a pearl, stasis pull or nether
+exit). `sweep_occupancy.js` scores settings on every capture at once, since a
+change that helps one level often costs another.
+
+Measured 2026-10-22 on the `suite` slot (Purpur 26.3, natural world), occupancy
+defaults vs the old track pipeline, same scorer. Cells are prec32 / found64 /
+missed, in %:
+
+| level | old tracks | occupancy | notes |
+|---|---|---|---|
+| g1 solo | 42 / 58 / 42 | 58 / 67 / 21 | walking is the weak part (delay x speed) |
+| g2 two apart | 67 / 90 / 10 | 90 / 95 / 5 | ECE 0.05 |
+| g3 three apart | 10 / 13 / 87 | 72 / 85 / 8 | ECE 0.08 |
+| g4 five apart | 0 / 0 / 100 | 5 / 4 / 84 | joins every 60 s ~ render delay, plus a render-magnet base: unsolved |
+| g5 joins in one poll | 48 / 54 / 46 | 91 / 94 / 4 | resolved from the leaves (reverse start) |
+| g6 together | 17 / 32 / 68 | 39 / 48 / 15 | ranked 73; who is where inside one box is not observable |
+| g7 pearls, stasis | 67 / 71 / 29 | 79 / 90 / 6 | after a jump: 88% found |
+| g8 portals (magnet base) | 0 / 0 / 100 | 33 / 32 / 60 | queue ~10 min behind |
+| g9 portals, quiet | 22 / 32 / 68 | 75 / 79 / 2 | after an exit: 77% found; short trips from a quiet base read as "still there" |
+| p263 crowd (5 real clients) | 0 / 0 / 100 | 28 / 86 / 3 | ECE 0.04 |
+
+Two capture hazards found the hard way: pre-generating ground with Dynmap
+paused still QUEUES every generated chunk (the plugin now purges the queue
+before anybody joins), and some ground renders so much (the base at 1500, 1500)
+that it backs the queue up by minutes for everyone -- which the model has to
+handle, but which a portal test should not depend on.
+
 ## Files
 
 | | |
@@ -53,6 +103,8 @@ old server's Dynmap.
 | `setup.py` | downloads and provisions a server slot (Paper 1.21.4 or Purpur) with the production map geometry |
 | `build_plugin.py` | builds the passive truth plugin from `harness/src` (javac, no Gradle) |
 | `run.py` | one scripted scenario end to end, then drains the render queue |
+| `run_graded.py` | the graded scenarios in order on one slot, resuming where a batch stopped |
+| `score_occupancy.js`, `sweep_occupancy.js` | who-is-where accuracy of `viewer/js/occupancy.js` (or the old tracks), per capture or across many |
 | `run_gameplay.py`, `collect_gameplay.py` | real-client sessions, one or a declared batch |
 | `portal_fixture.py` | builds the physical portal pads for `--profile portals` |
 | `liveness.py`, `quiet_images.py`, `seed_public_baselines.py`, `prepared_collection_resources_v1.py`, `crowd_turnover_v1.py` | runner support: watchdog, image baselines, resource guard, crowd plans |

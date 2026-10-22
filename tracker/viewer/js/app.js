@@ -70,7 +70,7 @@
         halfLifeMs: map.get("halfLifeMs"), imageSource: map.get("imageSource"),
         fillContext: map.get("fillContext"), showGrid: map.get("showGrid"), showRuler: map.get("showRuler"),
         showMarkers: map.get("showMarkers"), tileKinds: map.get("tileKinds"),
-        showPortals: map.get("showPortals"), showTracks: map.get("showTracks"), politicalOn: !!state.politicalOn,
+        showPortals: map.get("showPortals"), showTracks: map.get("showTracks"), showOccupancy: map.get("showOccupancy"), politicalOn: !!state.politicalOn,
         trackFilter: map.get("trackFilter"),
         skewOverride: state.skewOverride, blocksPerTile: state.blocksPerTile, mapType: state.mapType,
         corrWindowMs: state.corrWindowMs, dataBase: state.dataBase, livePollMs: state.livePollMs,
@@ -888,6 +888,8 @@
         ? state.trackView.length + " here / " + (state.fullTrackCount || state.tracks.length) + " total" : "";
     }
 
+    renderOccupancy(m, w, c);
+
     /* --- cursor-dependent.
        Both feeds run up to the cursor rather than to the end of the window, so
        they have to re-render as it moves; gating them on the window alone left
@@ -954,6 +956,69 @@
     renderHeatLegend();
     syncPolitical(false);
     syncRangeInputs();
+  }
+
+  /* ------------------------------------------------- who is where ------ */
+
+  /* Occupancy (occupancy.js) answers "who was likely where" as probabilities.
+     It is built from the data, for the stretches of log the window touches,
+     and cached; the window's trail is fetched when the window changes and the
+     cursor's beliefs (and the picked area's ranking) when the cursor moves.
+     In history mode the worker holds the model and does the work. */
+  var occ = { key: "", windowKey: "", inflight: false, again: false, history: null, view: null, cache: null, cacheModel: null, built: null, builtKey: "" };
+  function renderOccupancy(m, w, c) {
+    if (!map.get("showOccupancy")) {
+      if (occ.view || occ.key) { occ.key = ""; occ.windowKey = ""; occ.view = null; map.setOccupancy(null); }
+      P.renderOccupancy($("occPanel"), null, occUi());
+      $("occCount").textContent = "";
+      return;
+    }
+    var dataKey = [m.tiles.length, m.snapshots.length, Math.floor(m.bounds.maxMs / 60000), state.historyReady ? "h" : "m"].join("|");
+    var windowKey = dataKey + "|" + w.t0 + "|" + w.t1;
+    var key = windowKey + "|" + Math.floor(c / 10000) + "|" + JSON.stringify(state.occArea || null);
+    if (key === occ.key) return;
+    occ.key = key;
+    if (occ.inflight) { occ.again = true; return; }
+    var wantHistory = windowKey !== occ.windowKey, q = { from: w.t0, to: w.t1, cursor: c, area: state.occArea || null, history: wantHistory, maxSteps: 240 };
+    occ.inflight = true;
+    $("occCount").textContent = "computing…";
+    var work = state.historyReady && compute
+      ? compute.run("historyOccupancy", Object.assign({ modelOptions: modelOptions() }, q))
+      : new Promise(function (resolve) {
+          // Main thread (no worker, or not in history mode): yield a frame first.
+          setTimeout(function () {
+            if (occ.cacheModel !== m) { occ.cacheModel = m; occ.cache = {}; occ.builtKey = ""; }
+            if (occ.builtKey !== windowKey) { occ.built = DV.occupancy.build(m, { from: w.t0, to: w.t1, cache: occ.cache }); occ.builtKey = windowKey; }
+            var v = DV.occupancy.view(occ.built, { cursor: c, area: q.area });
+            v.history = wantHistory ? occ.built.history(w.t0, w.t1, 240) : null;
+            resolve(v);
+          }, 0);
+        });
+    work.then(function (v) {
+      if (wantHistory) { occ.history = v.history; occ.windowKey = windowKey; }
+      v.history = occ.history;
+      occ.view = v;
+      map.setOccupancy(v);
+      P.renderOccupancy($("occPanel"), v, occUi());
+      $("occCount").textContent = v.now.length ? v.now.length + " online" : "";
+    }).catch(function (e) {
+      state.lastError = "occupancy: " + (e.message || e); updateStatus();
+      $("occCount").textContent = "";
+    }).then(function () {
+      occ.inflight = false;
+      if (occ.again) { occ.again = false; occ.key = ""; renderSlow(); }
+    });
+  }
+  function occUi() {
+    return {
+      colour: function (name) { return map.playerColour(name); },
+      onRadius: function (r) {
+        state.occRadius = r;
+        if (state.occArea) state.occArea = { x: state.occArea.x, z: state.occArea.z, r: r };
+        renderSlow();
+      },
+      onFocus: function (x, z) { map.centerWorld(x, z, Math.max(map.view().scale, 4)); }
+    };
   }
 
   /* Force the panels that are otherwise change-gated to redraw (theme switch,
@@ -1415,6 +1480,12 @@
   }
   function selectTile(info) {
     selected = info ? { tx: info.tx, tz: info.tz } : null;
+    // With probabilities on, a click also asks "who was likely here".
+    if (info && map.get("showOccupancy")) {
+      state.occArea = { x: (info.world.x0 + info.world.x1) / 2, z: (info.world.z0 + info.world.z1) / 2, r: state.occRadius || 64 };
+      $("occGroup").open = true;
+      renderSlow();
+    }
     $("tileGroup").open = true;
     attachHeight(info, state.model);
     P.renderTileDetail($("tilePanel"), info, state.model, transport.cursor, seek);
@@ -1575,6 +1646,7 @@
       tileKinds: s.tileKinds || "all",
       showPortals: !!s.showPortals,
       showTracks: !!s.showTracks,
+      showOccupancy: !!s.showOccupancy,
       trackFilter: s.trackFilter || ""
     });
     if (typeof s.speedIdx === "number") transport.setSpeedIndex(s.speedIdx);
@@ -1972,6 +2044,7 @@
     $("showPortals").checked = map.get("showPortals");
     $("showPolitical").checked = !!state.politicalOn;
     $("showTracks").checked = map.get("showTracks");
+    $("showOccupancy").checked = map.get("showOccupancy");
     $("trackFilter").value = map.get("trackFilter") || "";
     $("halfLife").value = Math.round(map.get("halfLifeMs") / 1000);
     $("halfLifeVal").textContent = M.fmtDur(map.get("halfLifeMs"));
@@ -2121,6 +2194,10 @@
     $("showTracks").addEventListener("change", function () {
       map.set({ showTracks: this.checked });
       invalidatePanels(); renderSlow(); saveSettings();
+    });
+    $("showOccupancy").addEventListener("change", function () {
+      map.set({ showOccupancy: this.checked });
+      renderSlow(); saveSettings();
     });
     $("trackFilter").addEventListener("input", function () {
       map.set({ trackFilter: this.value.trim() });

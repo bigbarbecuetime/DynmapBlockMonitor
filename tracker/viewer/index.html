@@ -111,6 +111,7 @@
         <label class="chk"><input type="checkbox" id="showGrid" checked> Tile grid (8&times;8) &amp; chunks (16&times;16)</label>
         <label class="chk"><input type="checkbox" id="showRuler" checked> Coordinate ruler</label>
         <label class="chk"><input type="checkbox" id="showMarkers" checked> World border &amp; markers</label>
+        <label class="chk"><input type="checkbox" id="showOccupancy"> Player probabilities (who is likely where)</label>
         <label class="chk"><input type="checkbox" id="showTracks"> Player tracks &amp; events</label>
         <div class="row" id="trackFilterRow" hidden>
           <div class="field">
@@ -251,6 +252,11 @@
     <details class="group" open>
       <summary>At the cursor</summary>
       <div id="nowPanel"></div>
+    </details>
+
+    <details class="group" id="occGroup" open>
+      <summary>Who is where <span class="count" id="occCount"></span></summary>
+      <div id="occPanel"></div>
     </details>
 
     <details class="group" open>
@@ -460,6 +466,7 @@
 <script src="js/tiles.js"></script>
 <script src="js/timeline.js"></script>
 <script src="js/infer.js"></script>
+<script src="js/occupancy.js"></script>
 <script src="js/overrides.js"></script>
 <script src="js/regions.js"></script>
 <script src="js/panels.js"></script>

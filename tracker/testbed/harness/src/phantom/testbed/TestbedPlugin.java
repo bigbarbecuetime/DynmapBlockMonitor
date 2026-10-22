@@ -228,6 +228,12 @@ public final class TestbedPlugin extends JavaPlugin implements org.bukkit.event.
                 }
             }
         }
+        /* Pausing stops Dynmap RENDERING, not queueing: every generated chunk
+           still put its tiles on the queue, and unpausing rendered them during
+           the scenario -- a flood at each newly generated base that kept the
+           queue minutes deep and pushed real players' renders minutes late.
+           Drop that backlog before anybody joins. */
+        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "dynmap purgequeue");
         // Back on before anybody joins. Everything from here is a render the
         // scenario caused, which is the whole measurement.
         Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "dynmap pause none");

@@ -1,6 +1,6 @@
 /* Same production algorithms, isolated from pointer, canvas and transport work. */
 self.window = self;
-importScripts("csv.js", "model.js", "timeline.js", "infer.js", "compute.js", "history.js");
+importScripts("csv.js", "model.js", "timeline.js", "infer.js", "occupancy.js", "compute.js", "history.js");
 var dataset = null, datasetGeneration = 0;
 var LOGS = {chunks:"chunks.csv", players:"players.csv", blocks:"block_changes.csv", feed:"feed_events.csv", collection:"collection.csv"};
 
@@ -90,6 +90,21 @@ self.onmessage = async function (ev) {
       tracks.overrides = dataset.tracks.overrides || [];
       result = {tracks:tracks, events:dataset.events.filter(function (e) { return e.endMs >= p.from && e.ms <= p.to; }),
         score:DV.infer.scoreTracks(model,dataset.tracks,{from:p.from,to:p.to}), totalTracks:dataset.tracks.length};
+    } else if (msg.kind === "historyOccupancy") {
+      /* Built for the window's stretches only (a long session in order from its
+         start), cached per data version; a cursor move is just a query. */
+      var om = fullModel(p.modelOptions);
+      if (dataset.occVersion !== dataset.modelVersion) { dataset.occCache = {}; dataset.occVersion = dataset.modelVersion; dataset.occKey = null; dataset.occHistoryKey = null; }
+      var okey = p.from + ":" + p.to;
+      if (dataset.occKey !== okey) {
+        dataset.occ = DV.occupancy.build(om, {from: p.from, to: p.to, cache: dataset.occCache});
+        dataset.occKey = okey; dataset.occHistory = null;
+      }
+      // The trail and strips change with the window, not the cursor: computed once per window.
+      var hkey = p.from + ":" + p.to;
+      if (p.history && dataset.occHistoryKey !== hkey) { dataset.occHistory = dataset.occ.history(p.from, p.to, p.maxSteps); dataset.occHistoryKey = hkey; }
+      result = DV.occupancy.view(dataset.occ, {cursor: p.cursor, area: p.area, minP: p.minP});
+      result.history = p.history ? dataset.occHistory : null;
     } else if (msg.kind === "model") {
       result = DV.compute.modelData(DV.model.build(p.chunks, p.players, p.options));
     } else if (msg.kind === "tracks") {

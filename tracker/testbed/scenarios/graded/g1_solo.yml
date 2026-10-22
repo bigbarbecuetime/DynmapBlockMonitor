@@ -1,0 +1,22 @@
+# Level 1: one player alone. Every render is theirs, so this is the ceiling for
+# placement and the floor for everything else. Mixes the things real players do
+# at a base (standing, mining, building) with walks and a sprint between spots.
+durationSec: 720
+pregenRadius: 12
+warmupSec: 180
+actors:
+  alpha:
+    name: Alpha
+    joinSec: 0
+    leaveSec: 720
+    startX: 300
+    startZ: 300
+    legs:
+      - {type: stand, sec: 90}
+      - {type: mine, sec: 120, period: 4}
+      - {type: walk, x: 700, z: 300}
+      - {type: build, sec: 90, period: 4}
+      - {type: sprint, x: 700, z: 700}
+      - {type: stand, sec: 120}
+      - {type: walk, x: 300, z: 300}
+      - {type: mine, sec: 120, period: 5}

@@ -239,6 +239,30 @@ writes no row at all.
 
 ## Beyond plotting
 
+**Player probabilities** (Controls, map layers) answer "who is likely where"
+without ever assigning a track to a name. `js/occupancy.js` gives every online
+name a probability over chunks at every 30 s step, plus the probability that
+they are in another dimension:
+
+- **Map.** Each name's chunks at the cursor are filled in that name's colour,
+  brighter where the probability is higher: a sure belief is a bright patch, a
+  diffuse one a faint wash. Beneath it, paler, the window's trail: each chunk's
+  probability averaged over the window, i.e. where they probably spent it. A
+  ring marks 32 blocks round the best point, labelled with the probability of
+  being inside it (and "elsewhere NN%" for another dimension).
+- **Who is where** (Readouts). Click the map and the area round the click is
+  ranked: every online name with its probability of being within 32/64/128/256
+  blocks. These are each name's own probabilities, not shares, so a group of
+  five lists all five. Below, every online name's best point, P(within 32/64
+  blocks), P(elsewhere), and a strip of its certainty per step across the
+  window (grey cap = elsewhere).
+
+How it works, and what each choice was measured against, is in the header of
+`occupancy.js`; the scorer and graded test-bed scenarios are in
+`../testbed/` (`score_occupancy.js`, `scenarios/graded/`). In history mode the
+worker builds it for the stretches of log the window touches and caches them;
+a cursor move is a query.
+
 **Tracks** are a checkbox, not a view mode, so they overlay whichever map you are
 looking at. Their points are stored in WORLD coordinates and projected through
 the active map's matrix, so the same track draws correctly on the flat map and
@@ -598,6 +622,7 @@ neighbouring cells from different projections.
 | `js/model.js` | **the interesting one** — clock skew, coverage, error windows, joins/leaves, coordinates |
 | `js/tiles.js` | map stage: pan/zoom, tile images, heatmap |
 | `js/timeline.js` | timeline bands + the playback clock |
+| `js/occupancy.js` | who is likely where: per-name probability maps (factorial HMM + identity layer) |
 | `js/panels.js` | read-out panels |
 | `js/overrides.js` | the reviewer's own answers: store, API, localStorage fallback |
 | `js/app.js` | wiring, loading, live mode, keyboard |

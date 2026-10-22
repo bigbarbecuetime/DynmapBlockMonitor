@@ -1,0 +1,34 @@
+# Non-standard movement: ender pearls (short instant hops), a stasis-chamber pull
+# across the map and back. Bravo is a steady control elsewhere.
+durationSec: 780
+pregenRadius: 12
+warmupSec: 180
+actors:
+  alpha:
+    name: Alpha
+    joinSec: 0
+    leaveSec: 780
+    startX: 300
+    startZ: 300
+    legs:
+      - {type: mine, sec: 90, period: 4}
+      - {type: teleport, x: 340, z: 300}
+      - {type: teleport, x: 380, z: 310}
+      - {type: build, sec: 90, period: 4}
+      - {type: teleport, x: 2400, z: -1600}
+      - {type: mine, sec: 150, period: 4}
+      - {type: build, sec: 90, period: 4}
+      - {type: teleport, x: 380, z: 310}
+      - {type: mine, sec: 120, period: 4}
+      - {type: teleport, x: 420, z: 350}
+      - {type: build, sec: 120, period: 4}
+  bravo:
+    name: Bravo
+    joinSec: 60
+    leaveSec: 720
+    startX: -1200
+    startZ: 900
+    legs:
+      - {type: build, sec: 200, period: 4}
+      - {type: walk, x: -1200, z: 1100}
+      - {type: mine, sec: 300, period: 4}

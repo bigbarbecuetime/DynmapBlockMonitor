@@ -1,0 +1,40 @@
+# Level 3: three players far apart, staggered joins and staggered leaves.
+durationSec: 780
+pregenRadius: 12
+warmupSec: 180
+actors:
+  alpha:
+    name: Alpha
+    joinSec: 0
+    leaveSec: 660
+    startX: 300
+    startZ: 300
+    legs:
+      - {type: mine, sec: 150, period: 4}
+      - {type: walk, x: 650, z: 300}
+      - {type: stand, sec: 90}
+      - {type: build, sec: 150, period: 4}
+  bravo:
+    name: Bravo
+    joinSec: 120
+    leaveSec: 780
+    startX: -1200
+    startZ: 900
+    legs:
+      - {type: build, sec: 120, period: 4}
+      - {type: walk, x: -1200, z: 1250}
+      - {type: mine, sec: 150, period: 4}
+      - {type: stand, sec: 120}
+      - {type: walk, x: -900, z: 1250}
+  charlie:
+    name: Charlie
+    joinSec: 240
+    leaveSec: 720
+    startX: 1500
+    startZ: -1100
+    legs:
+      - {type: walk, x: 1500, z: -800}
+      - {type: mine, sec: 120, period: 4}
+      - {type: stand, sec: 60}
+      - {type: sprint, x: 1100, z: -800}
+      - {type: build, sec: 120, period: 4}
