@@ -121,7 +121,9 @@ the lower the coupling, the more every chain gains from sitting on a base that
 renders a lot -- and a base that floods Dynmap's queue also starves everyone
 else's renders, so quiet players have little to hold them. `couple` 0.6 -> 0.8
 moved the suite mean from 54.9 / 64.3 / 25.4 to 58.9 / 65.4 / 22.9 (g4 34 ->
-56, g6 43 -> 40, p263 calibration 0.04 -> 0.11). On g8 the base's backlog grows
+56, g6 43 -> 40, p263 calibration 0.04 -> 0.11). Charging a co-located chain
+the same share of the box's silence (so the coupling is symmetric) cost g6
+40 -> 32 and left g8 where it was. On g8 the base's backlog grows
 from seconds to 10+ minutes in a quarter of an hour; the quiet bases' renders
 arrive 6-10 minutes late, after their chains have already settled on the busy
 base, so neither the delay nor the positions can be recovered from the other.
