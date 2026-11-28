@@ -44,6 +44,21 @@ services:
     env_file: .env
     volumes:
       - ./data:/data
+
+  # Viewer for the logs at http://127.0.0.1:8080/viewer/
+  viewer:
+    image: ghcr.io/bigbarbecuetime/dynmap-tracker:latest
+    container_name: dynmap-viewer
+    restart: on-failure
+    command: ["python", "viewer/serve.py", "--host", "0.0.0.0", "--port", "8080", "--no-browser"]
+    environment:
+      DYNMAP_URL: ${DYNMAP_URL}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/app/data:ro
+      - ./calibration:/app/calibration
+      - ./overrides:/app/overrides
 ```
 
 `.env` (fill in your server; full option list in the table below)
