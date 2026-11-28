@@ -6,6 +6,8 @@
        node tools/calibrate.js                 # score as configured
        node tools/calibrate.js --search        # search, with held-out folds
        node tools/calibrate.js --cv            # cross-validate only
+       node tools/calibrate.js --tracks T.csv  # score tracks made elsewhere
+                                               # (testbed/mechanism/boxhmm_gpu.py)
 
    Runs the REAL pipeline. model.js and infer.js are loaded and executed exactly
    as the browser runs them, so a number printed here is a number the viewer will
@@ -143,13 +145,12 @@ function buildAt(DV, raw, params) {
     mapConfigs: raw.maps,
     renderDelayMs: params.renderDelayMs
   });
-  const from = model.tiles[0].tileMs, to = model.tiles[model.tiles.length - 1].tileMs;
+  // No window: buildTracks reads the whole log, which is what it was always
+  // handed here anyway (first tile to last).
   const r = DV.infer.buildTracks(model, {
-    from, to, mapConfigs: raw.maps,
+    mapConfigs: raw.maps,
     sliceMs: params.sliceMs,
-    clusterRadius: params.clusterRadius,
-    // HELD=0 turns the chunk-loader pass off, for a before/after on one dataset.
-    heldSites: process.env.HELD !== "0"
+    clusterRadius: params.clusterRadius
   });
   return { model, tracks: Array.isArray(r) ? r : (r.tracks || []) };
 }
@@ -271,8 +272,57 @@ const showVec = v => clampVec(v).map((x, i) => SPACE[i].key + "=" + SPACE[i].sho
 
 /* ------------------------------------------------------------------- main */
 
+/* Tracks made outside this pipeline (testbed/mechanism/boxhmm_gpu.py --tracks), scored
+   with the same matching as the pipeline's own: one row per name per step, chunk
+   centre as the position. A step the model puts in ELSEWHERE (nether, or nowhere
+   anything can change) is a gap in the track, not a position -- so a point there
+   counts as NO TRACK rather than as wherever the leftover mass happened to peak. */
+function loadTrackCsv(file) {
+  const rows = parseCsv(fs.readFileSync(file, "utf8"));
+  const byName = new Map();
+  for (const r of rows) {
+    if (parseFloat(r.pelse) >= 0.5) continue;
+    if (!byName.has(r.player)) byName.set(r.player, []);
+    byName.get(r.player).push({ ms: Date.parse(r.time), tx: +r.cx * 16 + 8, tz: +r.cz * 16 + 8 });
+  }
+  const tracks = [];
+  for (const [player, pts] of byName) {
+    pts.sort((a, b) => a.ms - b.ms);
+    let cur = null;
+    for (const p of pts) {
+      if (!cur || p.ms - cur.lastMs > 60000) {
+        cur = { id: player + "@" + p.ms, player, startMs: p.ms, lastMs: p.ms, points: [] };
+        tracks.push(cur);
+      }
+      cur.points.push(p);
+      cur.lastMs = p.ms;
+    }
+  }
+  return tracks;
+}
+
 function main() {
   const args = process.argv.slice(2);
+  const ti = args.indexOf("--tracks");
+  if (ti >= 0) {
+    const tracks = loadTrackCsv(args[ti + 1]);
+    const records = loadCalibration();
+    const rows = records.map(rec => {
+      const p = modelPosition(tracks, rec.player, rec.ms);
+      return { rec, err: p ? Math.hypot(p.x - rec.x, p.z - rec.z) : NaN, found: !!p };
+    });
+    const errs = rows.filter(r => r.found).map(r => r.err).sort((a, b) => a - b);
+    report("external tracks " + path.basename(args[ti + 1]) + " (" + tracks.length + " tracks):", {
+      rows, n: records.length, matched: errs.length,
+      mean: errs.length ? errs.reduce((a, b) => a + b, 0) / errs.length : Infinity,
+      median: errs.length ? errs[errs.length >> 1] : Infinity,
+      worst: errs.length ? errs[errs.length - 1] : Infinity
+    });
+    console.log("  within 8: " + errs.filter(e => e <= 8).length + "  16: " + errs.filter(e => e <= 16).length +
+      "  32: " + errs.filter(e => e <= 32).length + "  64: " + errs.filter(e => e <= 64).length +
+      "  128: " + errs.filter(e => e <= 128).length);
+    return;
+  }
   const DV = loadPipeline();
   const raw = {
     chunks: DV.csv.parse(fs.readFileSync(path.join(DATA, "chunks.csv"), "utf8")).rows,
@@ -288,7 +338,7 @@ function main() {
     console.log("below are a measurement, not a validated fit.");
   }
 
-  const base = { renderDelayMs: undefined, sliceMs: 60000, clusterRadius: 176 };
+  const base = { renderDelayMs: undefined, sliceMs: 60000, clusterRadius: 240 };
   const baseBuilt = buildAt(DV, raw, base);
   const baseDelay = baseBuilt.model.renderDelayMs;
   console.log("auto-estimated render delay: " + (baseDelay / 1000).toFixed(0) + "s");
@@ -304,7 +354,7 @@ function main() {
        returned its own starting point while placing 0 of 5 points. Seeding at a
        configuration known to produce tracks gives the first comparison
        something to work with. */
-    const x0 = [baseDelay, 60000, 176];
+    const x0 = [baseDelay, 60000, 240];
     const res = nelderMead(f, x0, [15000, 15000, 24], 60);
     console.log("\nsearched " + evals + " parameter sets");
     console.log("best on ALL points: " + showVec(res.x));
@@ -344,4 +394,5 @@ function main() {
   }
 }
 
-main();
+if (require.main === module) main();
+module.exports = {loadCalibration, assignSessions, modelPosition};

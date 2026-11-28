@@ -1,0 +1,12 @@
+durationSec: 120
+warmupSec: 20
+actors:
+  alpha:
+    name: Alpha
+    joinSec: 0
+    leaveSec: 120
+    startX: 200
+    startZ: 200
+    legs:
+      - {type: walk, x: 500, z: 200, speed: 4.3}
+      - {type: mine, sec: 30, period: 3}

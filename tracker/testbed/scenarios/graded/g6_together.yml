@@ -1,0 +1,42 @@
+# Level 6, the hardest case: players inside one tick box. Alpha and Bravo work
+# 24 blocks apart, Bravo leaves the group for a trip and comes back, Charlie
+# arrives and stands 40 blocks off. A region holding several players should list
+# all of them; exactly who stands where inside one box is not observable.
+durationSec: 840
+pregenRadius: 12
+warmupSec: 180
+actors:
+  alpha:
+    name: Alpha
+    joinSec: 0
+    leaveSec: 840
+    startX: 300
+    startZ: 300
+    legs:
+      - {type: mine, sec: 240, period: 4}
+      - {type: build, sec: 240, period: 4}
+      - {type: stand, sec: 120}
+      - {type: mine, sec: 240, period: 4}
+  bravo:
+    name: Bravo
+    joinSec: 90
+    leaveSec: 780
+    startX: 324
+    startZ: 300
+    legs:
+      - {type: build, sec: 150, period: 4}
+      - {type: walk, x: 900, z: 300}
+      - {type: mine, sec: 120, period: 4}
+      - {type: walk, x: 330, z: 310}
+      - {type: build, sec: 300, period: 4}
+  charlie:
+    name: Charlie
+    joinSec: 300
+    leaveSec: 720
+    startX: 260
+    startZ: 330
+    legs:
+      - {type: stand, sec: 120}
+      - {type: mine, sec: 150, period: 4}
+      - {type: walk, x: 300, z: 340}
+      - {type: build, sec: 200, period: 4}

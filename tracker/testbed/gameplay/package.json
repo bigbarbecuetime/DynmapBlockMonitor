@@ -1,0 +1,12 @@
+{
+  "name": "dynmap-gameplay-qa",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node play.js"
+  },
+  "dependencies": {
+    "mineflayer": "4.33.0",
+    "mineflayer-pathfinder": "2.4.5"
+  }
+}

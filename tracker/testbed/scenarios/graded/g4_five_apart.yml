@@ -1,0 +1,58 @@
+# Level 4: five players apart, one joining every minute, leaving one by one.
+durationSec: 840
+pregenRadius: 11
+warmupSec: 240
+actors:
+  alpha:
+    name: Alpha
+    joinSec: 0
+    leaveSec: 600
+    startX: 300
+    startZ: 300
+    legs:
+      - {type: mine, sec: 180, period: 4}
+      - {type: walk, x: 600, z: 300}
+      - {type: build, sec: 240, period: 4}
+  bravo:
+    name: Bravo
+    joinSec: 60
+    leaveSec: 840
+    startX: -1200
+    startZ: 900
+    legs:
+      - {type: build, sec: 150, period: 4}
+      - {type: walk, x: -1200, z: 1200}
+      - {type: stand, sec: 120}
+      - {type: mine, sec: 200, period: 4}
+  charlie:
+    name: Charlie
+    joinSec: 120
+    leaveSec: 720
+    startX: 1500
+    startZ: -1100
+    legs:
+      - {type: walk, x: 1500, z: -800}
+      - {type: mine, sec: 200, period: 4}
+      - {type: stand, sec: 120}
+      - {type: build, sec: 120, period: 4}
+  delta:
+    name: Delta
+    joinSec: 180
+    leaveSec: 780
+    startX: -900
+    startZ: -1500
+    legs:
+      - {type: mine, sec: 150, period: 4}
+      - {type: sprint, x: -600, z: -1500}
+      - {type: build, sec: 200, period: 4}
+  echo:
+    name: Echo
+    joinSec: 240
+    leaveSec: 660
+    startX: 1900
+    startZ: 1600
+    legs:
+      - {type: build, sec: 120, period: 4}
+      - {type: stand, sec: 90}
+      - {type: walk, x: 1900, z: 1300}
+      - {type: mine, sec: 150, period: 4}

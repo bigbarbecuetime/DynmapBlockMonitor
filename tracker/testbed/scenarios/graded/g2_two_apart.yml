@@ -1,0 +1,28 @@
+# Level 2: two players far apart, joining at different times. The second join
+# is the identity anchor: a new box appearing after Bravo joins is Bravo.
+durationSec: 720
+pregenRadius: 12
+warmupSec: 180
+actors:
+  alpha:
+    name: Alpha
+    joinSec: 0
+    leaveSec: 600
+    startX: 300
+    startZ: 300
+    legs:
+      - {type: mine, sec: 150, period: 4}
+      - {type: walk, x: 650, z: 300}
+      - {type: stand, sec: 120}
+      - {type: build, sec: 120, period: 4}
+  bravo:
+    name: Bravo
+    joinSec: 150
+    leaveSec: 720
+    startX: -1200
+    startZ: 900
+    legs:
+      - {type: build, sec: 120, period: 4}
+      - {type: walk, x: -1200, z: 1250}
+      - {type: mine, sec: 150, period: 4}
+      - {type: stand, sec: 120}

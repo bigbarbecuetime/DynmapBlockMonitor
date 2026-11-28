@@ -1,0 +1,20 @@
+name: PhantomTestbed
+version: 1.0
+main: phantom.testbed.TestbedPlugin
+api-version: '1.21'
+# POSTWORLD so the worlds the scenario names already exist when onEnable runs;
+# the scheduler task then waits out the warmup before anything moves.
+load: POSTWORLD
+description: Scripted players at known positions, for measuring the Dynmap tracker.
+commands:
+  qapregen:
+    description: Console-only region preparation while no QA players are online
+    usage: /qapregen <x> <z> <chunk-radius>
+    permission: phantomqa.setup
+  qatp:
+    description: Initial QA client placement on generated surface terrain
+    usage: /qatp <player> <x> <z>
+    permission: phantomqa.setup
+permissions:
+  phantomqa.setup:
+    default: op

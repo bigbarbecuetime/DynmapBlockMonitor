@@ -1,0 +1,49 @@
+# Portal travel. The map watches the overworld only (as on elgeis), so a nether
+# trip is a box going dark while the name stays online, then a box appearing at
+# the exit. Alpha returns through the same portal once and exits 1,000 blocks
+# away the second time; Bravo makes one trip; Charlie never leaves (control).
+durationSec: 900
+# Known portals (overworld blocks), standing in for elgeis's public Nelt list.
+# Read by the scorer only; the server ignores the key.
+portals: [[296, 296], [-1200, 896], [1300, -500]]
+pregenRadius: 12
+warmupSec: 180
+actors:
+  alpha:
+    name: Alpha
+    joinSec: 0
+    leaveSec: 900
+    startX: 300
+    startZ: 300
+    legs:
+      - {type: mine, sec: 120, period: 4}
+      - {type: nether, x: 37, z: 37}
+      - {type: stand, sec: 150}
+      - {type: teleport, x: 304, z: 296}
+      - {type: build, sec: 120, period: 4}
+      - {type: nether, x: 38, z: 37}
+      - {type: stand, sec: 120}
+      - {type: teleport, x: 1300, z: -500}
+      - {type: mine, sec: 150, period: 4}
+  bravo:
+    name: Bravo
+    joinSec: 60
+    leaveSec: 840
+    startX: -1200
+    startZ: 900
+    legs:
+      - {type: build, sec: 180, period: 4}
+      - {type: nether, x: -150, z: 112}
+      - {type: stand, sec: 180}
+      - {type: teleport, x: -1196, z: 904}
+      - {type: mine, sec: 300, period: 4}
+  charlie:
+    name: Charlie
+    joinSec: 120
+    leaveSec: 780
+    startX: 1500
+    startZ: 1500
+    legs:
+      - {type: mine, sec: 200, period: 4}
+      - {type: walk, x: 1500, z: 1200}
+      - {type: build, sec: 300, period: 4}

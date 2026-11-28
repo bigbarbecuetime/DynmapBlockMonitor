@@ -32,6 +32,11 @@ window.DV = window.DV || {};
      difference between "ignore it" and "there is a hole in your data". */
   var RETENTION_MS = 28000;
 
+  /* What a Mojang username can be: 3-16 characters of letters, digits and
+     underscore. Used to tell a name the server gave us from a placeholder it
+     substituted for one -- see the roster build. */
+  var NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
+
   /* ==========================================================================
      COORDINATE MODEL -- the one place tiles become world coordinates.
      --------------------------------------------------------------------------
@@ -375,6 +380,28 @@ window.DV = window.DV || {};
        minute past the session that produced it -- which is how tracks were being
        created in windows with nobody online, and therefore no name.
        ======================================================================== */
+    /* WHAT THE TEST BED SAID ABOUT THIS SEARCH, and why it is now a fallback.
+
+       Run against a server where every player's position was known to the
+       block (tracker/testbed), the hit curve this function maximises turned out
+       to be nearly flat and the peak meaningless:
+
+         shift        0s     20s    40s    60s    80s   120s   180s   300s
+         explained  98.6%  99.5%  99.7%  99.9%  98.3%  94.3%  88.1%  75.8%
+         TRUE error  172b    ---   ---    88b     ---    62b    96b   160b
+
+       98.6% of tiles are already inside somebody's session at zero shift, so
+       the peak is decided by a handful of tail tiles -- and on a short run with
+       a draining queue it chose 100s, then 167s, while the shift that actually
+       put estimates on players was 90s. Worse, presence carries no information
+       at all when the whole log is one long session: this search then has
+       nothing to work with and still returns a confident number.
+
+       So the search is kept only for logs with enough quiet gaps to make it
+       mean something, and the ANSWER IS ANCHORED to a physical event first --
+       see estimateRenderDelayFromEdges. What a join edge measures is not a
+       statistical peak: it is the time between somebody arriving on an empty
+       server and the first tile their arrival caused. */
     function estimateRenderDelay(rawList, occupied) {
       if (!rawList.length || !occupied.length) return 0;
       var startsArr = occupied.map(function (o) { return o[0]; });
@@ -404,6 +431,98 @@ window.DV = window.DV || {};
       return best;
     }
 
+    /* The delay, measured at an edge instead of searched for.
+
+       An empty server renders nothing. So the gap between somebody joining an
+       empty server and the first tile that follows is the queue depth at that
+       moment, plus however long they took to move -- one physical event, not a
+       peak in a flat curve. The same edge measured on the production log three
+       independent ways came out at 41-95s (median 66); on the test bed's first
+       join it is 36s, against a queue that later ran to 300s under sustained
+       exploration.
+
+       THE SPREAD IS THE POINT, and it is why this returns a median over edges
+       rather than a fitted constant: the delay is a queue, it deepens while
+       players generate work and drains when they stop, and no single number is
+       right for a whole log. What a single number can do is stop tracks being
+       drawn a minute past the session that made them, which is what it is for.
+
+       Edges are only usable when the server actually emptied and refilled --
+       fewer than two and this says so by returning null, and the caller falls
+       back to the search rather than to a confident-sounding guess. */
+    function estimateRenderDelayFromEdges(rawList, snaps) {
+      if (!rawList.length || snaps.length < 2) return null;
+      var samples = [];
+      for (var i = 1; i < snaps.length; i++) {
+        // .count here: these are the light occupancy snapshots, which already
+        // carry the names-as-a-floor correction, not the full model snapshots.
+        if (!(snaps[i - 1].count === 0 && snaps[i].count > 0)) continue;
+        var join = snaps[i].ms;
+        // The first render after the join, and only if it lands before the
+        // NEXT quiet stretch -- a first render four hours later is not this
+        // join's, it is the next session's.
+        var next = null;
+        for (var j = i + 1; j < snaps.length; j++) {
+          if (snaps[j].count === 0) { next = snaps[j].ms; break; }
+        }
+        var lo = 0, hi = rawList.length;
+        while (lo < hi) { var mid = (lo + hi) >> 1; if (rawList[mid] < join) lo = mid + 1; else hi = mid; }
+        if (lo >= rawList.length) continue;
+        var first = rawList[lo];
+        if (next !== null && first > next) continue;
+        var d = first - join;
+        // A render arriving inside a second of a join was already queued before
+        // it; past ten minutes we are looking at somebody who joined and stood
+        // still, not at the queue.
+        if (d >= 1000 && d <= 600000) samples.push(d);
+      }
+      if (samples.length < 2) return null;
+      samples.sort(function (a, b) { return a - b; });
+      return { ms: samples[samples.length >> 1], samples: samples.length,
+               p25: samples[Math.floor(samples.length * 0.25)],
+               p75: samples[Math.floor(samples.length * 0.75)] };
+    }
+
+    /* How far behind the map is running, measured where it cannot be argued
+       with: after everybody has left.
+
+       An empty server produces no new chunk loads, so every tile drawn after
+       the last player leaves was queued before they went. The gap between the
+       leave and the last of those renders is therefore the queue depth at that
+       moment -- not an estimate of it, the thing itself.
+
+       WHY THIS MATTERS MORE THAN THE NUMBER SUGGESTS. A render queue that keeps
+       up settles at a few tens of seconds and stays there. One that does not
+       keep up grows without bound, and on the test bed an undersized render
+       pool with three players exploring drove it past SEVENTEEN MINUTES and
+       still climbing -- every position the tracker reported was minutes stale
+       and nothing in the data said so. This is what says so. */
+    function measureQueueDrain(rawList, snaps) {
+      if (!rawList.length || snaps.length < 2) return null;
+      var samples = [];
+      for (var i = 1; i < snaps.length; i++) {
+        if (!(snaps[i - 1].count > 0 && snaps[i].count === 0)) continue;
+        var left = snaps[i].ms;
+        // The gap ends when somebody joins again; renders after that could be
+        // theirs and say nothing about the backlog.
+        var until = Infinity;
+        for (var j = i + 1; j < snaps.length; j++) {
+          if (snaps[j].count > 0) { until = snaps[j].ms; break; }
+        }
+        var last = null;
+        for (var k = 0; k < rawList.length; k++) {
+          if (rawList[k] < left) continue;
+          if (rawList[k] >= until) break;
+          last = rawList[k];
+        }
+        if (last !== null) samples.push(last - left);
+      }
+      if (!samples.length) return null;
+      samples.sort(function (a, b) { return a - b; });
+      return { p50: samples[samples.length >> 1], max: samples[samples.length - 1],
+               samples: samples.length };
+    }
+
     /* Intervals during which at least one player was online, from the snapshots.
        Built before the tiles are placed on the timeline, because the tiles are
        about to be aligned TO it. */
@@ -422,22 +541,56 @@ window.DV = window.DV || {};
     /* Occupancy, read straight off the player rows -- needed BEFORE the tiles are
        placed on the timeline, because they are about to be aligned to it. A light
        scan rather than the full snapshot build, which happens further down. */
+    /* Counts the NAMES too, not just the count column: a name in the sample is
+       proof that account was connected, so a sample of one against a count of
+       zero means one person was on. Reading only the count called those moments
+       empty and handed the tiles rendered in them to nobody. */
     var occSnaps = [], occSeen = new Map();
     for (i = 0; i < playerRows.length; i++) {
       var pr = playerRows[i];
       if (pr.event || pr.error || pr.count === "" || pr.count === undefined) continue;
-      var pms2 = parseMs(pr.time);
-      if (!occSeen.has(pms2)) { occSeen.set(pms2, true); occSnaps.push({ ms: pms2, count: parseInt(pr.count, 10) || 0 }); }
+      var pms2 = parseMs(pr.time), occ = occSeen.get(pms2);
+      if (!occ) { occ = { ms: pms2, count: parseInt(pr.count, 10) || 0, named: 0, names: new Set() }; occSeen.set(pms2, occ); occSnaps.push(occ); }
+      if (pr.player && (!NAME_RE.test(pr.player) || !occ.names.has(pr.player.toLowerCase()))) {
+        occ.named++; if (NAME_RE.test(pr.player)) occ.names.add(pr.player.toLowerCase());
+      }
     }
+    for (i = 0; i < occSnaps.length; i++) occSnaps[i].count = Math.max(occSnaps[i].count, occSnaps[i].named);
     occSnaps.sort(function (a, b) { return a.ms - b.ms; });
     var occupied = occupiedIntervals(occSnaps);
 
     var rawTileMsList = [];
     for (i = 0; i < rawTiles.length; i++) rawTileMsList.push(rawTiles[i].rawTileMs - skewMs);
     rawTileMsList.sort(function (a, b) { return a - b; });
-    var renderDelayMs = opts.renderDelayMs === undefined
-      ? estimateRenderDelay(rawTileMsList, occupied)
-      : opts.renderDelayMs;
+    /* TWO MEASUREMENTS OF ONE QUEUE, and neither is the whole truth.
+
+       The join edge is a physical event -- somebody arrives on an empty server,
+       and the first tile that follows is the queue depth right then. The search
+       is a statistical fit over the whole log. They disagree, and the test bed
+       explains why: the queue is SHALLOWEST at a join (nobody has been
+       generating work) and deepens under sustained play. On the production log
+       the edges say 36s over 41 joins (p25 27s, p75 63s) and the search says
+       73s; scored against that server's 21 ground-truth positions, 73s places
+       17 of them and 36s places 9. The search wins there because most tiles are
+       logged mid-session, not just after a join.
+
+       So: the larger of the two, and the reason is not "bigger is better" but
+       that each is a floor on a different part of the log, and a shift that is
+       too SMALL drags a track back before the session that produced it -- the
+       failure the whole correction exists to prevent. Both numbers are kept and
+       both are reported; renderDelayMode lets a scoring harness pin either one
+       and measure the difference rather than argue about it. */
+    // occSnaps, not the full snapshots: those are built further down, and this
+    // has to run before the tiles are placed on the timeline.
+    var delayEdges = estimateRenderDelayFromEdges(rawTileMsList, occSnaps);
+    var delaySearch = estimateRenderDelay(rawTileMsList, occupied);
+    var queueDrain = measureQueueDrain(rawTileMsList, occSnaps);
+    var delayMode = opts.renderDelayMode || "auto";
+    var renderDelayMs =
+      opts.renderDelayMs !== undefined ? opts.renderDelayMs
+      : delayMode === "edges" ? (delayEdges ? delayEdges.ms : delaySearch)
+      : delayMode === "search" ? delaySearch
+      : delayEdges ? Math.max(delayEdges.ms, delaySearch) : delaySearch;
 
     var tiles = [];
     var manual = (opts.skewMs !== null && opts.skewMs !== undefined);
@@ -542,6 +695,20 @@ window.DV = window.DV || {};
       if (t2.kind === "load") loadCount++; else editCount++;
     }
 
+    // Pixel-localized surface changes are measurements separate from the
+    // load/edit heuristic. Old recordings without this optional file still
+    // build identically. Never interpret a changed pixel as a block ID/player.
+    var blockByTile = new Map();
+    (opts.blockChangeRows || []).forEach(function (r) {
+      var key = r.tile + "|" + Number(r.tile_ts);
+      var x = Number(r.x), z = Number(r.z);
+      if (r.kind !== "surface-change" || !isFinite(x) || !isFinite(z)) return;
+      if (!blockByTile.has(key)) blockByTile.set(key, []);
+      blockByTile.get(key).push({ x: x, z: z, pixels: Number(r.changed_pixels), delta: Number(r.mean_delta),
+        fromMs: parseMs(r.baseline_time), toMs: parseMs(r.image_time) });
+    });
+    tiles.forEach(function (t) { t.blockCells = blockByTile.get(t.url + "|" + t.rawTileMs) || []; });
+
     /* ---- pass 2: player rows ------------------------------------------ */
     /* Rows sharing one "time" are ONE snapshot (tracker.py writes one row per
        online name). Rebuild the roster before drawing any conclusion from it.
@@ -556,8 +723,25 @@ window.DV = window.DV || {};
       if (p.error) { playerErrors.push({ ms: pms, reason: p.error }); continue; }
       if (p.count === "" || p.count === undefined) continue;
       var snap = byTime.get(pms);
-      if (!snap) { snap = { ms: pms, count: parseInt(p.count, 10) || 0, roster: [] }; byTime.set(pms, snap); C.snapshots.push(snap); }
-      if (p.player) snap.roster.push(p.player);
+      if (!snap) { snap = { ms: pms, count: parseInt(p.count, 10) || 0, roster: [], unnamed: [] }; byTime.set(pms, snap); C.snapshots.push(snap); }
+      /* A sample entry that cannot be a username is not one. Mojang usernames are
+         3-16 characters of [A-Za-z0-9_], so "Anonymous Player" -- which this
+         server returned once, alongside a real name, with a count of 2 -- has a
+         space in it and could never be anybody's account. It is the server
+         declining to name someone, which is exactly the fact `truncated` already
+         carries, so route it there: keep the entry OUT of the roster and leave
+         the count alone, and the snapshot reads "2 online, 1 named" on its own.
+
+         The alternative was letting it stand as a player, and it does not stand
+         still: it joins, it leaves, it collects sessions, and attribution will
+         hand it a track that some real person walked. A placeholder cannot own a
+         track. Anything rejected here is named in the data-quality report rather
+         than silently dropped -- if a Geyser server ever puts a Bedrock gamertag
+         through this rule, that is where you will see it. */
+      if (p.player) {
+        if (!NAME_RE.test(p.player)) snap.unnamed.push(p.player);
+        else if (!snap.roster.some(function (name) { return name.toLowerCase() === p.player.toLowerCase(); })) snap.roster.push(p.player);
+      }
     }
     C.playerSeen = playerRows.length;
 
@@ -566,14 +750,29 @@ window.DV = window.DV || {};
       var s = snapshots[i];
       s.roster.sort();
       s.i = i;
+      if (!s.unnamed) s.unnamed = [];   // snapshots cached from an older build
       /* Two independent things can disagree here, and they mean opposite things:
          count > roster  -- the server capped/hid its SLP sample list, so names
                             are missing and a derived "leave" may be an artifact.
-         count < roster  -- the sample still lists someone the count says is gone
-                            (observed on this server at a disconnect boundary);
-                            the snapshot is internally inconsistent. */
-      s.truncated = s.count > s.roster.length;
+         count < roster  -- the count is SHORT of the sample. Not a contradiction
+                            to be split down the middle: a name in the sample is
+                            the server telling us that account was connected, and
+                            it has no reason to invent one. The count is the side
+                            that can be made to lie -- a vanish plugin drops the
+                            admin from the head-count, and this server hides
+                            players from Dynmap the same way (dyncount reads 0
+                            with three people on). Every one of the 61 here is
+                            short by exactly one and lasts exactly one poll. */
+      /* Placeholders count as accounted for: the server did return an entry for
+         that player, it just would not name them, so the sample was not CAPPED.
+         Otherwise one anonymised entry also raised "some players could not be
+         named", reporting one event as two different problems. */
+      s.truncated = s.count > s.roster.length + s.unnamed.length;
       s.overfull = s.count < s.roster.length;
+      /* The head-count we can defend: names are evidence of presence, so the
+         roster is a FLOOR under the count, never a competitor to it. Placeholders
+         count too -- "Anonymous Player" is somebody, just not somebody named. */
+      s.online = Math.max(s.count, s.roster.length + s.unnamed.length);
     }
 
     /* ---- lifecycle -> coverage intervals ------------------------------ */
@@ -615,6 +814,10 @@ window.DV = window.DV || {};
       bounds.minMs = Math.min(bounds.minMs, tiles[0].tileMs);
       bounds.maxMs = Math.max(bounds.maxMs, tiles[tiles.length - 1].tileMs);
     }
+    /* The newest ROW, kept separately because extendLive() below can push maxMs
+       past it: in live mode the two answer different questions -- "how far does
+       the timeline reach" and "when did we last actually hear anything". */
+    bounds.dataMaxMs = bounds.maxMs;
 
     var coverage = [], open = null;
     /* Binary search, not a scan: this is called once per lifecycle event, and a
@@ -657,6 +860,7 @@ window.DV = window.DV || {};
       open.endMs = isFinite(bounds.maxMs) ? bounds.maxMs : open.startMs;
       open.complete = false;
       open.endReason = "still running / not yet stopped";
+      open.open = true;                  // the only run extendLive() may move
       coverage.push(open);
     }
     // No lifecycle rows at all (someone loaded a hand-trimmed CSV): assume the
@@ -665,9 +869,103 @@ window.DV = window.DV || {};
       coverage.push({ startMs: bounds.minMs, endMs: bounds.maxMs, complete: false, endReason: "no start/stop markers in file" });
     }
 
+    /* ==========================================================================
+       COVERAGE ON THE CORRECTED CLOCK
+       --------------------------------------------------------------------------
+       The intervals above are host-clock facts about the tracker PROCESS: it was
+       up from this start marker until that stop marker. But everything the viewer
+       DRAWS sits on the corrected clock -- a tile is plotted at
+       renderMs - renderDelayMs, which is skew + queue depth EARLIER than the poll
+       that found it. So a run's first tiles land before its own start marker, and
+       asking the raw interval "were you running then?" answered NO about rows the
+       tracker itself wrote. On this log that was 426 tiles drawn as bars sitting
+       on top of the "tracker not running" hatch, with the tile panel calling them
+       "outside a tracker run" and the Now panel reporting changes at a moment it
+       said nothing was recorded.
+
+       The observation window genuinely does open before the start marker, and by
+       a knowable amount: Dynmap's since-feed hands the first poll its whole ~28s
+       buffer, and the chunk load that a render is evidence of happened
+       renderDelayMs before the render. So in corrected time a run covers from
+       startMs - (retention + renderDelayMs). Here that bound is 101s against a
+       worst observed overhang of 97s -- it explains every one of those tiles
+       without claiming coverage past what the feed can actually deliver.
+
+       The end needs no such shift: a tile is always plotted before the poll that
+       caught it, so nothing overhangs a stop marker.
+
+       Runs whose lookbacks overlap merge, which is what this log's 2-4s
+       stop/start restart pairs always physically were. Merging matters because
+       callers sum these intervals to measure off-time, and overlapping ones would
+       count the same second twice.
+       ======================================================================== */
+    var lookbackMs = retention + renderDelayMs;
+    var dataCoverage = [];
+    for (i = 0; i < coverage.length; i++) {
+      coverage[i].dataStartMs = coverage[i].startMs - lookbackMs;
+      var tail = dataCoverage[dataCoverage.length - 1];
+      if (tail && coverage[i].dataStartMs <= tail.endMs) {
+        if (coverage[i].endMs > tail.endMs) tail.endMs = coverage[i].endMs;
+      } else {
+        dataCoverage.push({ startMs: coverage[i].dataStartMs, endMs: coverage[i].endMs });
+      }
+    }
+
+    /* Binary search, not the scan this replaced: covered() is called once per
+       tile on every rebuild and once per hovered pixel, and a log with 53 runs
+       paid all 53 comparisons every time. */
     function covered(ms) {
-      for (var j = 0; j < coverage.length; j++) if (ms >= coverage[j].startMs && ms <= coverage[j].endMs) return true;
-      return false;
+      var lo = 0, hi = dataCoverage.length;
+      while (lo < hi) { var mid = (lo + hi) >> 1; if (dataCoverage[mid].startMs <= ms) lo = mid + 1; else hi = mid; }
+      var c = dataCoverage[lo - 1];
+      return !!c && ms <= c.endMs;
+    }
+
+    /* ==========================================================================
+       THE LIVE EDGE
+       --------------------------------------------------------------------------
+       Every interval above ends at a logged row, because a row is the only proof
+       the model has. That makes the newest row the end of the world, which is
+       wrong while the tracker is still up: it writes NOTHING when a poll finds
+       nothing changed, so a quiet hour and a dead tracker look identical in the
+       file. The viewer, tailing that file, knows something the file does not --
+       that time is passing and the run has no stop marker yet -- and this is
+       where it says so.
+
+       Only a run still marked open may be extended, and only forward. If the
+       tracker did die in that silence the claim is wrong until its next start
+       writes "closed without warning", which retro-closes the run at its last
+       real row -- the correction is already in the lifecycle handling above, so
+       the mistake is temporary and self-repairing. A cleanly stopped run is never
+       extended: it said when it ended.
+
+       Mutates in place rather than rebuilding, because it is called on every live
+       poll and a rebuild of this log costs ~380 ms of full passes to move one
+       number. covered() and uncoveredMs() read the same array objects, so they
+       follow along. */
+    function extendLive(ms) {
+      if (!isFinite(ms) || !(ms > bounds.maxMs)) return false;
+      var last = coverage[coverage.length - 1];
+      if (!last || !last.open) return false;
+      bounds.maxMs = ms;
+      last.endMs = ms;
+      var tail = dataCoverage[dataCoverage.length - 1];
+      if (tail) tail.endMs = ms;
+      return true;
+    }
+
+    /* Milliseconds between a and b that no run covers. The one implementation of
+       this: the panels and the timeline tooltip both need it, and both used to
+       decide "was anything recorded here?" from a single instant, which is how a
+       bucket spanning an outage could show bars and call itself unrecorded. */
+    function uncoveredMs(aMs, bMs) {
+      if (!(bMs > aMs)) return 0;
+      var on = 0;
+      for (var j = 0; j < dataCoverage.length; j++) {
+        var s = Math.max(aMs, dataCoverage[j].startMs), e = Math.min(bMs, dataCoverage[j].endMs);
+        if (e > s) on += e - s;
+      }
+      return Math.max(0, (bMs - aMs) - on);
     }
 
     /* ---- poll cadence, inferred rather than assumed ------------------- */
@@ -693,55 +991,186 @@ window.DV = window.DV || {};
 
     /* ---- joins / leaves ---------------------------------------------- */
     /* Only ever derived by diffing two adjacent snapshots. Anything that could
-       make that diff a lie -- a tracker restart in between, a player-ping outage
-       in between, a capped sample on either side -- is marked uncertain instead
-       of being presented as a clean join/leave. */
-    var transitions = [];
+       make that diff a lie -- a short tracker restart in between, a one-poll
+       player-ping error in between, a capped sample on either side -- is marked
+       uncertain instead of being presented as a clean join/leave.
+
+       AND SOME DIFFS ARE NOT A LIE, THEY ARE A FICTION. A diff only means
+       anything if we were watching for the whole stretch between the two
+       samples. After the tracker has been down for hours, the row before the
+       outage and the row after it are two unrelated observations: everyone in
+       the old roster and not the new one is reported leaving, everyone new is
+       reported joining, all of it stamped at the instant the tracker came back
+       -- twelve people who never touched the game at 2:39pm. The timing is not
+       merely uncertain, it is invented, and marking it with a "?" does not undo
+       stamping an event that did not happen at a time it did not happen at.
+
+       So a stretch we did not watch does not produce transitions at all. It
+       produces a RESUME: this is the roster as first seen on coming back, and
+       what happened out there is not recorded. Same for the first sample in the
+       log -- people already online when we started watching did not join then.
+
+       "Did not watch" is measured, not assumed: uncovered time (tracker off)
+       plus the failed-ping windows inside the interval. Under one player poll
+       cycle -- a restart that took three seconds, a single timed-out ping --
+       the timing is still good to within a poll, so those stay ordinary
+       uncertain transitions rather than throwing real events away. */
+    var blindLimitMs = Math.max(playerPollMs * 3, 60000);
+    var transitions = [], resumes = [];
     for (i = 0; i < snapshots.length; i++) {
       var cur = snapshots[i], prev = i > 0 ? snapshots[i - 1] : null;
-      if (!prev) {
-        for (var a = 0; a < cur.roster.length; a++) {
-          transitions.push(mkTrans(cur.ms, "join", cur.roster[a], prev, cur, true, "first snapshot: already online"));
-        }
+      /* Reset every build: snapshot objects are cached across incremental
+         builds, and a boundary stops being one as soon as coverage grows. */
+      cur.resumed = false;
+      var offMs = prev ? uncoveredMs(prev.ms, cur.ms) : 0;
+      var blindMs = prev ? offMs + windowMsBetween(playerWindows, prev.ms, cur.ms) : Infinity;
+      if (blindMs > blindLimitMs) {
+        cur.resumed = true;
+        resumes.push({ ms: cur.ms, online: cur.online, roster: cur.roster.slice(),
+                       prevMs: prev ? prev.ms : NaN, blindMs: prev ? blindMs : NaN,
+                       reason: !prev ? "the first player sample in the log"
+                             : offMs > blindLimitMs / 2
+                               ? "the tracker was off for " + fmtDur(blindMs) + " before this"
+                               : "the player ping was failing for " + fmtDur(blindMs) + " before this" });
         continue;
       }
       var gapReason = "";
-      if (!sameRun(coverage, prev.ms, cur.ms)) gapReason = "tracker was off between samples";
+      if (!sameRun(coverage, prev.ms, cur.ms)) gapReason = "tracker restarted between samples";
       else if (windowBetween(playerWindows, prev.ms, cur.ms)) gapReason = "player ping errored between samples";
+      /* Checked before the cap, because it is the more specific fact: both end up
+         with fewer names than the count, but one is SLP returning a short sample
+         and the other is the server holding a name back on purpose. */
+      else if (prev.unnamed.length || cur.unnamed.length) gapReason = "the server would not name someone in its own sample";
       else if (prev.truncated || cur.truncated) gapReason = "server capped its player sample list";
-      /* An internally inconsistent snapshot (more names listed than the count
-         claims) is common on this server right at a disconnect: the name sample
-         lags the count by a poll. Diffing against one of those manufactures a
-         leave that is really just the sample catching up, so say so. */
-      else if (prev.overfull || cur.overfull) gapReason = "a snapshot listed more names than its own count";
+      /* NOT a reason any more. A count below the sample used to flag the whole
+         transition as doubtful, which was the model hedging on whether the names
+         were real -- 61 of the 62 question marks in this log came from it. A name
+         is the server naming an account it had connected; it is the count that a
+         vanish plugin or a lagging status reply can understate. So the names are
+         taken at face value, s.online carries the floor they impose, and the
+         transition stands on its own. */
 
       var before = new Set(prev.roster), after = new Set(cur.roster);
       var joined = cur.roster.filter(function (nm) { return !before.has(nm); });
       var left = prev.roster.filter(function (nm) { return !after.has(nm); });
+      // A hidden name becoming visible is not a join, and a visible name
+      // becoming anonymous is not a departure. If the missing sample slots
+      // could explain a name difference, retain that uncertainty without
+      // manufacturing named edges for attribution. Real count changes below
+      // still produce unnamed transitions.
+      if (prev.online > prev.roster.length) joined = [];
+      if (cur.online > cur.roster.length) left = [];
       joined.forEach(function (nm) { transitions.push(mkTrans(cur.ms, "join", nm, prev, cur, !!gapReason, gapReason)); });
       left.forEach(function (nm) { transitions.push(mkTrans(cur.ms, "leave", nm, prev, cur, !!gapReason, gapReason)); });
 
-      /* The count can move by more than the named roster explains, because SLP
-         only returns a SAMPLE of names. Record the unexplained remainder instead
-         of dropping it -- requiring both rosters to be empty (the previous test)
-         silently lost every join on a server that caps its sample to a few names.
-         Only trust the arithmetic when names are known to be MISSING, though: on
-         an "overfull" snapshot (count below the number of names listed) the names
-         are the unreliable side, and subtracting them invents phantom players. */
-      var unexplained = (cur.count - prev.count) - (joined.length - left.length);
-      var namesMissing = prev.truncated || cur.truncated || (!cur.roster.length && !prev.roster.length);
-      if (unexplained !== 0 && namesMissing && !prev.overfull && !cur.overfull) {
-        var n = Math.abs(unexplained);
-        transitions.push(mkTrans(cur.ms, unexplained > 0 ? "join" : "leave",
-          n > 1 ? "(" + n + " unnamed)" : "(unnamed)", prev, cur, true,
-          gapReason || "the count moved by more than the named players explain; the server capped its sample"));
+      /* The head-count can move by more than the named roster explains, because
+         SLP only returns a SAMPLE of names. Record the unexplained remainder
+         instead of dropping it -- requiring both rosters to be empty (the previous
+         test) silently lost every join on a server that caps its sample to a few
+         names. Done on s.online rather than the raw count, so a count that was
+         merely short of its own sample no longer looks like people arriving: the
+         floor the names impose is already in both terms and cancels. */
+      var unexplained = (cur.online - prev.online) - (joined.length - left.length);
+      var namesMissing = prev.truncated || cur.truncated ||
+                         prev.unnamed.length || cur.unnamed.length ||
+                         (!cur.roster.length && !prev.roster.length);
+      /* A COUNT WITH NO NAMES, NAMED A MOMENT LATER, IS ONE EVENT.
+
+         Watch several people join at once and the status ping catches the
+         middle of it: one sample says "2 online" and lists nobody, the next
+         says "4 online" and names all four. Read literally that is two unnamed
+         people arriving, those same two leaving, and four different people
+         arriving -- three rows in the feed for one thing that happened, and the
+         two unnamed rows are about people who never went anywhere.
+
+         Measured on the test bed's five-player run, that is exactly what it
+         produced. So an unnamed count that the very next sample accounts for by
+         name is folded into that sample: same poll cycle, and the names cover
+         the count. Anything else still stands, because a count that moves and
+         is never explained is a real observation about somebody the server
+         would not name. */
+      if (unexplained !== 0 && namesMissing) {
+        /* The phantom is the DEPARTURE. The sample before named nobody while
+           counting somebody; this one names them. The count therefore appears
+           to drop by exactly the people who were anonymous a moment ago -- and
+           they did not leave, they were named. */
+        var namedNext = unexplained < 0 &&
+                        !prev.roster.length && prev.online > 0 &&
+                        cur.roster.length >= prev.online &&
+                        cur.ms - prev.ms <= Math.max(3 * playerPollMs, 60000);
+        if (!namedNext) {
+          var n = Math.abs(unexplained);
+          transitions.push(mkTrans(cur.ms, unexplained > 0 ? "join" : "leave",
+            n > 1 ? "(" + n + " unnamed)" : "(unnamed)", prev, cur, true,
+            gapReason || "the count moved by more than the named players explain; the server capped its sample"));
+        }
       }
     }
+    var feedEvents = (opts.feedEventRows || []).map(function (r) {
+      return { ms: parseMs(r.source_time), type: r.type === "playerjoin" ? "join" : r.type === "playerquit" ? "leave" : "",
+        player: r.account };
+    }).filter(function (e) { return e.type && NAME_RE.test(e.player || "") && isFinite(e.ms); });
+    feedEvents.forEach(function (e) {
+      // Direct public lifecycle events refine a sampled edge, never add a
+      // second copy of the same transition. No chat/display names are used.
+      var existing = transitions.find(function (t) {
+        return t.type === e.type && t.player === e.player && Math.abs(t.ms - e.ms) <= Math.max(30000, pollMs * 2);
+      });
+      if (existing) { existing.ms = e.ms; existing.source = "dynmap"; existing.uncertain = false; }
+    });
     transitions.sort(function (x, y) { return x.ms - y.ms; });
 
+    /* The counts shown are the defensible ones. Reading them off the raw column
+       produced rows like "Avery_strab3ry leave 0->0" -- a departure from a server
+       that already claimed to be empty, which is not a thing that can happen. */
     function mkTrans(ms, type, player, prev, cur, uncertain, reason) {
-      return { ms: ms, type: type, player: player, countBefore: prev ? prev.count : 0,
-               countAfter: cur.count, uncertain: uncertain, reason: reason || "" };
+      return { ms: ms, type: type, player: player, countBefore: prev ? prev.online : 0,
+               countAfter: cur.online, uncertain: uncertain, reason: reason || "" };
+    }
+
+    /* ---- how long a roster keeps describing the server ---------------- */
+    /* players.csv is a step function: a row holds until the next row, because a
+       poll that finds nothing changed writes nothing. That hold is what lets a
+       tile be matched to a roster minutes after the last sample -- and it is
+       only valid WHILE WE ARE WATCHING.
+
+       The case that forced this. Dynmap's update feed replays its retention
+       buffer, so the first poll after a restart returns tiles rendered up to a
+       couple of minutes BEFORE the tracker was up: on 2026-08-14 the 18:38:59
+       restart logged 22 tiles stamped 18:37:30-18:38:59, real map changes from
+       before we were watching. The last snapshot at or before them was fifteen
+       days old -- 07-30 18:31, nine players -- so those tiles were handed a
+       fortnight-stale roster, that roster became the candidate list for the
+       track built from them, and the track was attributed to IncompleteRiver,
+       who had not been online since July. The roster did not "hold" across
+       those fifteen days. It stopped meaning anything the moment the tracker
+       died, and nothing said so.
+
+       So each snapshot carries the instant its roster stops describing the
+       server: the next sample, or -- where the next sample is a resume, i.e.
+       there is a blind stretch in between -- the end of the watching. Past that
+       the answer is "unknown", which is a different thing from "nobody" and
+       from "these nine people".
+
+       The live tail is deliberately exempt: the newest sample holds without a
+       limit, because extendLive() moves the edge between builds and pinning
+       validity to a stale edge would blank out the "now" panel between polls.
+       Whether we are watching RIGHT NOW is covered() 's question, and the
+       panels already ask it. */
+    for (i = 0; i < snapshots.length; i++) {
+      var sv = snapshots[i], nxt = snapshots[i + 1];
+      if (nxt && !nxt.resumed) { sv.validUntilMs = nxt.ms; continue; }
+      if (!nxt && dataCoverage.length && sv.ms >= dataCoverage[dataCoverage.length - 1].startMs) {
+        sv.validUntilMs = Infinity;                    // newest sample, open end
+        continue;
+      }
+      /* Watching stopped somewhere after this sample. Whichever came first: the
+         end of this run's data, or the start of a ping outage. */
+      var lim = coverageEndAt(dataCoverage, sv.ms);
+      var pw = firstWindowAfter(playerWindows, sv.ms);
+      if (pw && pw.startMs < lim) lim = pw.startMs;
+      lim = Math.max(lim, sv.ms);
+      sv.validUntilMs = nxt ? Math.min(nxt.ms, lim) : lim;
     }
 
     /* ---- correlate tiles with who was online ------------------------- */
@@ -758,14 +1187,24 @@ window.DV = window.DV || {};
       var tm = tiles[i].tileMs;
       while (si + 1 < snapshots.length && snapshots[si + 1].ms <= tm) si++;
       var act = si >= 0 ? snapshots[si] : null;
-      tiles[i].online = act ? act.count : null;
-      tiles[i].roster = act ? act.roster : [];
+      /* null is not 0. A tile nobody was watching for is unattributable, and
+         saying "0 online" there would call it a server tick. */
+      var known = !!act && tm < act.validUntilMs;
+      tiles[i].rosterKnown = known;
+      tiles[i].online = known ? act.online : null;
+      tiles[i].roster = known ? act.roster : [];
       tiles[i].inCoverage = covered(tm);
       if (!tiles[i].inCoverage) stats.outsideCoverage++;
       if (tiles[i].online === 0) stats.whileEmpty++;
     }
     stats.overfullExamples = [];
+    stats.unnamed = 0; stats.unnamedStrings = [];
     for (i = 0; i < snapshots.length; i++) {
+      for (var u = 0; u < snapshots[i].unnamed.length; u++) {
+        stats.unnamed++;
+        var str = snapshots[i].unnamed[u];
+        if (stats.unnamedStrings.indexOf(str) < 0) stats.unnamedStrings.push(str);
+      }
       if (snapshots[i].truncated) stats.truncated++;
       if (snapshots[i].overfull) {
         stats.overfull++;
@@ -781,6 +1220,7 @@ window.DV = window.DV || {};
     for (i = 0; i < tiles.length; i++) steps.push({ ms: tiles[i].tileMs, kind: "tile", ref: i });
     for (i = 0; i < snapshots.length; i++) steps.push({ ms: snapshots[i].ms, kind: "snapshot", ref: i });
     for (i = 0; i < transitions.length; i++) steps.push({ ms: transitions[i].ms, kind: transitions[i].type, ref: i });
+    for (i = 0; i < resumes.length; i++) steps.push({ ms: resumes[i].ms, kind: "resume", ref: i });
     for (i = 0; i < chunkErrors.length; i++) steps.push({ ms: chunkErrors[i].ms, kind: "chunk-error", ref: i });
     for (i = 0; i < playerErrors.length; i++) steps.push({ ms: playerErrors[i].ms, kind: "player-error", ref: i });
     for (i = 0; i < events.length; i++) steps.push({ ms: events[i].ms, kind: "lifecycle", ref: i });
@@ -788,25 +1228,35 @@ window.DV = window.DV || {};
 
     var model = {
       tiles: tiles, tileIndex: tileIndex, tileBounds: tb,
-      snapshots: snapshots, transitions: transitions,
+      snapshots: snapshots, transitions: transitions, resumes: resumes,
       chunkErrors: chunkErrors, playerErrors: playerErrors,
       chunkWindows: chunkWindows, playerWindows: playerWindows,
-      events: events, coverage: coverage, steps: steps, bounds: bounds, stats: stats,
+      events: events, coverage: coverage, dataCoverage: dataCoverage,
+      lookbackMs: lookbackMs, steps: steps, bounds: bounds, stats: stats,
       neighbourMs: neighbourMs,
-      blocksPerTile: bpt, retentionMs: retention,
+      blocksPerTile: bpt, retentionMs: retention, feedEvents: feedEvents,
       mapType: mapType, mapTypes: mapTypes, tilesAllMaps: allTiles.length, duplicatesDropped: C.duplicates,
       // every map type, unfiltered -- infer.js needs the isometric ones for height
       allTiles: allTiles,
       pollMs: pollMs, playerPollMs: playerPollMs, playerChangeMs: playerChangeMs,
-      renderDelayMs: renderDelayMs, occupied: occupied,
+      renderDelayMs: renderDelayMs, delayEdges: delayEdges, queueDrain: queueDrain,
+      occupied: occupied,
       skew: { ms: skewMs, estimatedMs: estimated, overridden: manual,
               perRun: Array.from(runSkew.entries()).map(function (e) { return { run: e[0], ms: e[1] }; }),
               samples: diffs.length, rawMinMs: diffs.length ? diffs[0] : 0,
               rawMedianMs: median(diffs), rawMaxMs: diffs.length ? diffs[diffs.length - 1] : 0 },
       lag: lag,
-      covered: covered
+      covered: covered, uncoveredMs: uncoveredMs, extendLive: extendLive
     };
+    /* Before assess(), so the coverage percentage it reports is measured over the
+       same span the timeline will draw. */
+    if (opts.liveEdgeMs) extendLive(opts.liveEdgeMs);
     model.quality = assess(model);
+    if ((opts.collectionRows || []).length) {
+      model.quality.push({severity:"warning",code:"image-collection-incomplete",
+        title:opts.collectionRows.length + " image or configuration collection warnings",
+        detail:"Some image comparisons were skipped or failed. A missing block-cell record is not evidence that no blocks changed; see collection.csv for reasons."});
+    }
     return model;
   }
 
@@ -886,6 +1336,35 @@ window.DV = window.DV || {};
     return false;
   }
 
+  /* The end of the interval ms falls in -- how long the watching that covered
+     this moment went on for. ms itself when nothing covers it, so a caller can
+     treat the answer as "not one moment longer" without a special case. */
+  function coverageEndAt(intervals, ms) {
+    for (var i = 0; i < intervals.length; i++) {
+      if (ms >= intervals[i].startMs && ms <= intervals[i].endMs) return intervals[i].endMs;
+    }
+    return ms;
+  }
+
+  function firstWindowAfter(windows, ms) {
+    for (var i = 0; i < windows.length; i++) if (windows[i].startMs > ms) return windows[i];
+    return null;
+  }
+
+  /* How long of a - b we were blind for, rather than merely whether we were.
+     One timed-out ping and a two-hour outage both answer yes to the question
+     above, and the roster diff across them is worth completely different
+     amounts. Windows are already disjoint (groupErrors merges the consecutive
+     ones), so overlaps can just be summed. */
+  function windowMsBetween(windows, aMs, bMs) {
+    var ms = 0;
+    for (var i = 0; i < windows.length; i++) {
+      var s = Math.max(aMs, windows[i].startMs), e = Math.min(bMs, windows[i].endMs);
+      if (e > s) ms += e - s;
+    }
+    return ms;
+  }
+
   /* ---------------------------------------------------------- data quality */
 
   /* Everything that could make the picture misleading, stated plainly with a
@@ -959,14 +1438,63 @@ window.DV = window.DV || {};
           ". Where the timeline is hatched, nothing was being recorded -- a blank map there means nobody was watching, not that the server was quiet." });
     }
 
+    /* IS THE MAP KEEPING UP? Everything the tracker says about where somebody
+       was is only as fresh as Dynmap's render queue, and that queue can fall
+       behind without any single row of the log looking wrong.
+
+       Measured on the test bed: an undersized render pool with three players
+       exploring drove the queue past seventeen minutes and still climbing.
+       Every position reported in that run was minutes stale, every track was
+       drawn minutes behind the player, and the data-quality panel said nothing,
+       because no row was missing and no poll had failed. The only visible
+       symptom was here -- the time the map keeps rendering after everybody has
+       gone -- and nothing was looking at it.
+
+       The healthy number is small and steady: this server drains in 38s
+       (p50, over 37 quiet stretches) with a worst case of 112s. Past a couple
+       of minutes the queue is not draining between sessions, which means it is
+       not keeping up during them either. */
+    if (m.queueDrain && m.queueDrain.p50 > 120000) {
+      q.push({ severity: "serious", code: "render-queue-behind",
+        title: "The map is running " + fmtDur(m.queueDrain.p50) + " behind the server",
+        detail: "After the last player leaves, Dynmap keeps drawing tiles for " +
+          fmtDur(m.queueDrain.p50) + " (worst " + fmtDur(m.queueDrain.max) + ", measured over " +
+          m.queueDrain.samples + " quiet stretches). Those renders were queued while somebody was " +
+          "still online, so that gap IS the queue depth -- and a queue this deep means every " +
+          "position here is stale by about that much, and a moving player is misplaced by their " +
+          "speed times that. A walking player at 4.3 blocks/s is " +
+          Math.round(4.3 * m.queueDrain.p50 / 1000) + " blocks out. " +
+          "This is a server-side limit, not a tracker fault: raise Dynmap's tiles-rendered-at-once " +
+          "and parallelrendercnt, or accept that positions here are approximate to that scale." });
+    }
+
+    /* The first resume is the log's own beginning, which is not a gap in
+       anything. Anything past that is one. */
+    var restarts = (m.resumes || []).filter(function (r) { return isFinite(r.prevMs); });
+    if (restarts.length) {
+      q.push({ severity: "info", code: "roster-resumed",
+        title: "The roster picks up from scratch " + restarts.length + " time" + (restarts.length > 1 ? "s" : ""),
+        /* Dated, not just clocked: these are exactly the events that sit days
+           apart, and "2:40 AM" alone cannot say which 2:40 AM. */
+        detail: "At " + restarts.slice(0, 4).map(function (r) { return fmtDate(r.ms) + " (after " + fmtDur(r.blindMs) + " unwatched)"; }).join(", ") +
+          (restarts.length > 4 ? ", and " + (restarts.length - 4) + " more" : "") +
+          ". No joins or leaves are worked out across a stretch nobody was watching: the roster before it and the roster after it are two separate observations, and calling the difference between them a join or a leave would stamp a dozen events at the instant the tracker came back, none of which happened then. " +
+          "So somebody who left while the tracker was down has no leave here at all -- the feed shows the roster as first seen on the way back, and what happened out there is simply not recorded." });
+    }
+
     var offMs = 0;
     if (isFinite(m.bounds.minMs)) {
+      /* Measured on the SAME intervals the timeline hatches, so the percentage
+         here and the hatched width there are the same statement. Those are the
+         merged corrected-clock runs, not the raw process ones: what this line
+         claims is how much of the range has data, and the feed's lookback is
+         data. */
       var span = m.bounds.maxMs - m.bounds.minMs, on = 0;
-      for (var i = 0; i < m.coverage.length; i++) on += Math.max(0, m.coverage[i].endMs - m.coverage[i].startMs);
+      for (var i = 0; i < m.dataCoverage.length; i++) on += Math.max(0, m.dataCoverage[i].endMs - m.dataCoverage[i].startMs);
       offMs = Math.max(0, span - on);
       if (offMs > 1000) {
         q.push({ severity: "info", code: "off-time", title: "You are only seeing " + (100 * on / span).toFixed(0) + "% of this time range",
-          detail: "The tracker was off for " + fmtDur(offMs) + " of the " + fmtDur(span) +
+          detail: "Nothing was recorded for " + fmtDur(offMs) + " of the " + fmtDur(span) +
           " this file spans, shown hatched on the timeline. Live data is necessarily thin at first; a few hours of history usually reads much better." });
       }
     }
@@ -994,6 +1522,16 @@ window.DV = window.DV || {};
           uniqReasons(m.playerWindows) + "." });
     }
 
+    if (m.stats.unnamed) {
+      q.push({ severity: "serious", code: "placeholder-name",
+        title: "The server refused to name someone " + m.stats.unnamed + " time" + (m.stats.unnamed > 1 ? "s" : ""),
+        detail: "It returned " + m.stats.unnamedStrings.map(function (s) { return '"' + s + '"'; }).join(", ") +
+          " in the player sample, which cannot be a username (Mojang allows 3-16 characters of letters, digits and underscore). " +
+          "Somebody was online under it -- and note the head-count INCLUDED them, so this is not the same thing as the short counts above: there the server withheld a player from the count, here it withheld only the name. " +
+          "They are counted and simply not named, and joins or leaves worked out across those moments are marked with a ? . " +
+          "They are left out of the roster on purpose -- a placeholder that collects sessions and gets handed a track would put a real person's movements under a name that is not theirs." });
+    }
+
     var trunc = m.stats.truncated;
     if (trunc) {
       q.push({ severity: "serious", code: "sample-cap",
@@ -1003,18 +1541,21 @@ window.DV = window.DV || {};
 
     var over = m.stats.overfull;
     if (over) {
-      q.push({ severity: "warning", code: "count-below-roster",
-        title: "The server contradicted itself " + over + " time" + (over > 1 ? "s" : ""),
-        detail: "The server's own status reply was internally inconsistent (typically a stale name sample caught right at a disconnect). Trust the names less than the count here: " +
+      q.push({ severity: "info", code: "count-below-roster",
+        title: "The head-count came up short " + over + " time" + (over > 1 ? "s" : ""),
+        detail: "The server named more players than its own count admitted to, always by exactly one and never for longer than a single poll: " +
           m.stats.overfullExamples.map(function (x) { return fmtTime(x.ms) + " (count " + x.count + ", " + x.roster.length + " named)"; }).join(", ") +
-          (over > m.stats.overfullExamples.length ? ", ..." : "") + "." });
+          (over > m.stats.overfullExamples.length ? ", ..." : "") +
+          ". The names are taken as true here and the count is treated as the floor being wrong -- the server has no reason to name an account that was not connected, while a count can be made to understate (a vanish plugin drops the hidden player from it, and this server already hides everyone from Dynmap's own count). Nothing is marked uncertain for it." });
     }
 
     var orphan = m.stats.outsideCoverage;
     if (orphan) {
       q.push({ severity: "warning", code: "tile-outside-coverage",
-        title: orphan.toLocaleString() + " change" + (orphan > 1 ? "s" : "") + " landed just outside a tracker run",
-        detail: "Normal at a start or stop: the map can change a moment before the tracker starts watching and only be picked up afterwards. Worth a look only if this number is large." });
+        title: orphan.toLocaleString() + " change" + (orphan > 1 ? "s" : "") + " sits outside every tracker run",
+        detail: "A change picked up by a run's first poll is expected to predate that run's start marker, and " + fmtDur(m.lookbackMs) +
+          " of that overhang is already allowed for (the feed's " + fmtDur(m.retentionMs) + " buffer plus the " + fmtDur(m.renderDelayMs) +
+          " render queue). These fall outside even that, so their position on the timeline rests on a correction bigger than the mechanism explains. Worth a look only if this number is large." });
     }
 
     var idle = m.stats.whileEmpty;

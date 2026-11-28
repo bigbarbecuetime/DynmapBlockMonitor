@@ -1,0 +1,41 @@
+# The false-positive scenario. Almost nothing happens, and the tracker must not
+# invent anything: no tracks for players who are standing still, no movement
+# read out of ambient renders, no crossings between one person's two visits.
+#
+# This is the scenario that catches a change which "improves" placement by
+# hallucinating. Every metric can be gamed by a model that reports more, and
+# this is where that shows up as noise instead of accuracy.
+#
+# Kilo also carries the server's own quirk on purpose: allow-server-listings is
+# off, so the status ping answers "Anonymous Player" instead of the name. The
+# model has a rule for that string and the rule has never been tested against a
+# server that actually sends it.
+durationSec: 1200
+warmupSec: 90
+
+actors:
+  kilo:
+    name: Kilo
+    anonymous: true
+    joinSec: 0
+    leaveSec: 1200
+    startX: -5000
+    startZ: -5000
+    legs:
+      - {type: stand, sec: 300}
+      - {type: walk, x: -4900, z: -5000, speed: 4.3}
+      - {type: stand, sec: 600}
+      - {type: walk, x: -4900, z: -4900, speed: 4.3}
+
+  lima:
+    # One brief visit inside a long quiet stretch. The tracker should produce
+    # one short track here and nothing else -- and no crossing joining this to
+    # Kilo's blob 100 blocks away.
+    name: Lima
+    joinSec: 420
+    leaveSec: 660
+    startX: -4800
+    startZ: -5200
+    legs:
+      - {type: walk, x: -4600, z: -5200, speed: 4.3}
+      - {type: stand, sec: 120}

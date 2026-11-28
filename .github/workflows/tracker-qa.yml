@@ -1,0 +1,21 @@
+name: Tracker regression checks
+on:
+  push:
+    paths: ['tracker/**', '.github/workflows/tracker-qa.yml']
+  pull_request:
+    paths: ['tracker/**', '.github/workflows/tracker-qa.yml']
+jobs:
+  regressions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts --prefix tracker/testbed/gameplay
+      - run: python -m pip install numpy==2.4.4 psutil==7.2.2
+      - run: node --test tracker/testbed/*.test.js tracker/testbed/*.test.cjs tracker/testbed/gameplay/*.test.js
+      - run: python -m unittest discover -s tracker/testbed -p "test_*.py" -v

@@ -38,7 +38,6 @@ window.DV = window.DV || {};
          answering. Keyed by the metric name used in state.heatMetric. */
       ramps: {
         count:   [v("--heat-0"), v("--heat-1"), v("--heat-2"), v("--heat-3"), v("--heat-4"), v("--heat-5")],
-        last:    [v("--newest-0"), v("--newest-1"), v("--newest-2"), v("--newest-3"), v("--newest-4"), v("--newest-5")],
         recency: [v("--decay-0"), v("--decay-1"), v("--decay-2"), v("--decay-3"), v("--decay-4"), v("--decay-5")]
       }
     };
@@ -66,7 +65,7 @@ window.DV = window.DV || {};
       model: null,
       t0: 0, t1: 0, cursor: 0,
       mode: "hybrid",            // heat | images | hybrid | tracks
-      heatMetric: "count",       // count | recency | last
+      heatMetric: "count",       // count | recency
       heatScale: "sqrt",         // linear | sqrt | log
       halfLifeMs: 300000,
       imageSource: "auto",       // auto | historical | current | off
@@ -86,6 +85,7 @@ window.DV = window.DV || {};
       trackFilter: "",          // show only tracks for this player (substring, case-insensitive)
       selectedTrack: null,      // id of the track whose details are open
       showTracks: false,        // inferred player tracks (see infer.js)
+      showOccupancy: false,     // per-player probability maps (see occupancy.js)
       showPortals: false,       // public nether portals + highway (the Nelt)
       political: null,          // {date, tiles:Set} historical political map beneath
       // view: grid units (gx = tx, gy = -tz) at centre, plus px-per-tile
@@ -95,14 +95,15 @@ window.DV = window.DV || {};
 
     var heat = new Map();        // "tx,tz" -> {v, n, lastMs, firstMs}
     var heatMax = 0, heatCount = 0;
-    var images = new Map();      // url -> {img, ok, loading}
-    var queue = [], inflight = 0;
+    var summaryCache = null, summaryBaseMax = 0, summaryFactor = 1;
+    var images = DV.createImageCache(invalidate, {concurrency: MAX_INFLIGHT, cacheLimit: CACHE_LIMIT});
     var historical = null;       // Set of available data/chunks filenames, or null
     var urlTemplate = null;      // for tiles that never appear in the CSV
     var sessionStamp = Date.now();  // stable cache-buster; bumped only on demand
     var markers = null;             // Dynmap's marker layer, once fetched
     var tracks = null;              // inferred player tracks, if built
     var trackEvents = null;         // teleports / nether crossings between them
+    var occView = null;             // occupancy.js view: distributions at the cursor + window trails
     var portals = null, highways = null;
     var politicalDrawn = 0, politicalLodUsed = -1;
     var suppressedImages = false;
@@ -190,8 +191,25 @@ window.DV = window.DV || {};
        just dimming it. */
     function recomputeHeat() {
       var m = state.model;
-      var from = state.t0, to = state.cursor;
+      var from = state.t0, to = Math.min(state.t1, state.cursor);
       var tau = state.halfLifeMs / Math.LN2;
+      if (m && m.heatSummary) {
+        var summary = m.heatSummary;
+        if (from !== summary.from || to < summary.until || state.heatMetric !== summary.metric || state.halfLifeMs !== summary.halfLifeMs || state.tileKinds !== summary.kinds) {
+          heat.clear(); summaryCache = null; heatMax = 0; heatCount = 0; return;
+        }
+        if (summaryCache !== summary) {
+          heat.clear(); summaryBaseMax = 0;
+          summary.cells.forEach(function (cell) { heat.set(cell.key || cell.tx + "," + cell.tz,cell); summaryBaseMax = Math.max(summaryBaseMax,cell.v); });
+          summaryCache = summary; heatCount = summary.cells.length;
+        }
+        // Every cell ages by the same factor between updates. Keep one factor
+        // instead of cloning hundreds of thousands of cells on every frame.
+        summaryFactor = state.heatMetric === "count" ? 1 : Math.exp(-(to-summary.until)/tau);
+        heatMax = summaryBaseMax * summaryFactor;
+        return;
+      }
+      summaryCache = null; summaryFactor = 1;
 
       var full = !m || m !== acc.model || from !== acc.t0 ||
                  state.heatMetric !== acc.metric || state.halfLifeMs !== acc.halfLifeMs ||
@@ -238,14 +256,13 @@ window.DV = window.DV || {};
       acc.idx = i;
 
       /* Finalise over CELLS (a couple of thousand) rather than tiles (tens of
-         thousands). Both recency and "last" depend on the cursor for every cell,
+         thousands). Recent activity depends on the cursor for every cell,
          so this pass cannot be skipped -- but it is an order of magnitude smaller
          than the old full-tile walk. */
-      var metric = state.heatMetric, span = Math.max(1, to - from);
+      var metric = state.heatMetric;
       heat.forEach(function (c) {
         if (metric === "count") c.v = c.n;
-        else if (metric === "recency") c.v = c.accum * Math.exp(-(to - c.accumAt) / tau);
-        else c.v = Math.max(0, 1 - (to - c.lastMs) / span);  // newest = hottest
+        else c.v = c.accum * Math.exp(-(to - c.accumAt) / tau);
         if (c.v > heatMax) heatMax = c.v;
         heatCount++;
       });
@@ -253,7 +270,7 @@ window.DV = window.DV || {};
 
     function heatBin(v) {
       if (!(v > 0) || !(heatMax > 0)) return -1;
-      var f = v / heatMax;
+      var f = v * summaryFactor / heatMax;
       if (state.heatScale === "sqrt") f = Math.sqrt(f);
       else if (state.heatScale === "log") f = Math.log1p(f * 9) / Math.LN10;
       var b = Math.floor(f * HEAT_BINS);
@@ -298,47 +315,7 @@ window.DV = window.DV || {};
     }
 
     function getImage(url) {
-      var e = images.get(url);
-      if (e) return e;
-      e = { img: null, ok: false, loading: true };
-      images.set(url, e);
-      queue.push({ url: url, e: e });
-      pump();
-      return e;
-    }
-
-    function pump() {
-      while (inflight < MAX_INFLIGHT && queue.length) {
-        // let, not var: these are captured by the onload/onerror closures below.
-        // Function-scoped vars would be SHARED by every handler created in this
-        // loop, so whenever it iterates more than once each handler would write
-        // the last image into the last cache entry -- painting one tile's art at
-        // another tile's coordinates and leaving the rest stuck "loading" forever.
-        let job = queue.shift();
-        inflight++;
-        let img = new Image();
-        // No crossOrigin: we only ever draw these, never read pixels back, so a
-        // tainted canvas costs us nothing and this avoids needing CORS headers
-        // on the Dynmap host.
-        img.decoding = "async";
-        img.onload = function () { job.e.img = img; job.e.ok = true; job.e.loading = false; inflight--; pump(); invalidate(); };
-        img.onerror = function () { job.e.ok = false; job.e.loading = false; inflight--; pump(); invalidate(); };
-        img.src = job.url;
-      }
-      if (images.size > CACHE_LIMIT) {
-        /* Drop the oldest inserted entries (Map preserves insertion order), but
-           never one that is still in flight: evicting a loading entry orphans its
-           download -- the handler completes into an object nothing references, and
-           the next draw re-queues the identical URL. */
-        var drop = images.size - CACHE_LIMIT;
-        var keys = images.keys(), k;
-        while (drop > 0 && (k = keys.next().value) !== undefined) {
-          var e = images.get(k);
-          if (e && e.loading) continue;
-          images.delete(k);
-          drop--;
-        }
-      }
+      return images.get(url);
     }
 
     /* ------------------------------------------------------------- painting */
@@ -357,6 +334,7 @@ window.DV = window.DV || {};
     function flush() { needsDraw = false; draw(); }
 
     function draw() {
+      images.begin();
       resize();
       var w = state.w, h = state.h, s = state.scale;
       ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
@@ -467,12 +445,23 @@ window.DV = window.DV || {};
           var rr = cellRect(lit[i].tx, lit[i].tz);
           var pad = Math.max(2, Math.min(6, rr.s * 0.35));
           ctx.strokeRect(rr.x - pad, rr.y - pad, rr.s + pad * 2, rr.s + pad * 2);
+          // Exact changed surface cells from fetched snapshots. Their one-block
+          // footprint is distinct from the uncertainty disc of a player track.
+          (lit[i].blockCells || []).forEach(function (c) {
+            var a = worldToScreen(c.x, c.z, 64), b = worldToScreen(c.x + 1, c.z + 1, 64);
+            ctx.fillStyle = pal.tiles;
+            ctx.globalAlpha = 0.55;
+            ctx.fillRect(Math.min(a.x,b.x), Math.min(a.y,b.y), Math.max(2,Math.abs(a.x-b.x)), Math.max(2,Math.abs(a.y-b.y)));
+            ctx.globalAlpha = 1;
+          });
         }
       }
 
       /* --- inferred tracks, then server-published markers ---------------- */
+      drawOccupancy();
       drawTracks();
       drawTrackEvents();
+      drawRegions();
       drawPortals();
       drawMarkers();
 
@@ -482,6 +471,7 @@ window.DV = window.DV || {};
       drawPicked();
 
       if (state.showRuler) drawRuler(vis);
+      images.end();
     }
 
     /* ------------------------------------------------ political layer ---- */
@@ -677,19 +667,19 @@ window.DV = window.DV || {};
            Unattributed tracks share one muted slot so they never impersonate a
            named player. */
         var col = trackHue(tr, cs);
-        var pts = tr.points.filter(function (p) { return p.ms <= state.cursor; });
-        if (pts.length < 2) continue;
+        var pts = tr.points.filter(function (p) { return p.ms >= state.t0 && p.ms <= Math.min(state.t1,state.cursor); });
+        if (!pts.length) continue;
         var isSel = state.selectedTrack === tr.id;
-        /* HELD GROUND IS NOT A PATH. Somewhere kept loaded re-renders whichever
-           corner of itself ticked next, so joining those points draws a scribble
-           that reads as a person pacing -- which is precisely the thing that
-           made the tracks look uncorrelated. Draw the place instead: one ring
-           at the middle of everything it touched, and no line at all. */
-        if (tr.held) { drawHeldGround(tr, pts, col, isSel); continue; }
         ctx.strokeStyle = col;
         ctx.lineWidth = isSel ? 4 : 2;
         // Unattributed tracks recede; the selected one is pulled forward.
         ctx.globalAlpha = isSel ? 1 : (tr.confident ? 0.9 : 0.5);
+        /* A name somebody typed is drawn differently from a name the signal
+           earned. Dashes, because they read as "asserted" at any zoom and do
+           not compete with the colour, which already means the player. Without
+           this a pinned track is pixel-identical to a confident inference, and
+           the map stops being able to tell you which is which. */
+        ctx.setLineDash(tr.pinnedBy ? [7, 4] : []);
         ctx.beginPath();
         /* Track points are WORLD coordinates, so they go through the active
            map's projection like everything else -- which is what lets the same
@@ -699,6 +689,28 @@ window.DV = window.DV || {};
           if (j === 0) ctx.moveTo(q.x, q.y); else ctx.lineTo(q.x, q.y);
         }
         ctx.stroke();
+        ctx.setLineDash([]);
+
+        /* A moved position gets a ring where the renders actually put it, with
+           a hairline to where it was moved to. The correction is a claim about
+           the world and the measurement is a fact about the data: showing only
+           the corrected point would quietly delete the evidence. */
+        for (var pm = 0; pm < pts.length; pm++) {
+          if (!pts[pm].pinned || pts[pm].ex === undefined) continue;
+          var was = worldToScreen(pts[pm].ex, pts[pm].ez, 64);
+          var now = worldToScreen(pts[pm].tx, pts[pm].tz, 64);
+          ctx.globalAlpha = 0.55;
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath(); ctx.moveTo(was.x, was.y); ctx.lineTo(now.x, now.y); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.beginPath(); ctx.arc(was.x, was.y, 3.5, 0, 6.2832); ctx.stroke();
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = col;
+          ctx.beginPath(); ctx.arc(now.x, now.y, 3, 0, 6.2832); ctx.fill();
+        }
+        ctx.globalAlpha = isSel ? 1 : (tr.confident ? 0.9 : 0.5);
 
         var last = worldToScreen(pts[pts.length - 1].tx, pts[pts.length - 1].tz, 64);
         /* The head is drawn as the load DISC, not a dot: the estimate is the
@@ -730,9 +742,78 @@ window.DV = window.DV || {};
           ctx.textAlign = "center";
           ctx.fillStyle = pal.text1;
           var age = state.cursor - tr.lastMs;
-          var label = tr.player + (age > 90000 ? "  · " + M.fmtDur(age) + " ago" : "");
+          var label = tr.player + (tr.pinnedBy ? " (manual)" : tr.confident ? "" : " (likely)") +
+            (age > 90000 ? "  · " + M.fmtDur(age) + " ago" : "");
           ctx.fillText(label, last.x, last.y - 8);
         }
+      }
+      ctx.restore();
+    }
+
+    /* ------------------------------------------------- occupancy layer ---- */
+
+    /* Where each name probably is, drawn as probability rather than as a line.
+       Every chunk a name could be in is filled in that name's colour with an
+       opacity that grows with the probability, so a sure belief is a bright
+       patch and a diffuse one a faint wash -- the uncertainty is the picture.
+       Beneath it, fainter, the window's TRAIL: each chunk's probability
+       averaged over the window, i.e. where they probably spent it. A single
+       line through the most likely points would hide exactly the variable
+       certainty this is meant to show. */
+    function drawOccupancy() {
+      if (!occView || !state.showOccupancy) return;
+      var cs = getComputedStyle(canvas), filter = (state.trackFilter || "").toLowerCase();
+      function cellPath(cx, cz) {
+        var a = worldToScreen(cx * 16, cz * 16, 64), b = worldToScreen(cx * 16 + 16, cz * 16, 64);
+        var c = worldToScreen(cx * 16 + 16, cz * 16 + 16, 64), d = worldToScreen(cx * 16, cz * 16 + 16, 64);
+        if (Math.max(a.x, b.x, c.x, d.x) < 0 || Math.min(a.x, b.x, c.x, d.x) > state.w ||
+            Math.max(a.y, b.y, c.y, d.y) < 0 || Math.min(a.y, b.y, c.y, d.y) > state.h) return false;
+        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.lineTo(d.x, d.y); ctx.closePath();
+        return true;
+      }
+      function shown(name) { return !filter || name.toLowerCase().indexOf(filter) >= 0; }
+      ctx.save();
+      (occView.history || []).forEach(function (h) {
+        if (!shown(h.name)) return;
+        ctx.fillStyle = playerColour(h.name, cs);
+        for (var i = 0; i < h.cells.length; i += 3) {
+          var a = Math.min(0.45, Math.sqrt(h.cells[i + 2]) * 0.9);
+          if (a < 0.03 || !cellPath(h.cells[i], h.cells[i + 1])) continue;
+          ctx.globalAlpha = a; ctx.fill();
+        }
+      });
+      (occView.now || []).forEach(function (n) {
+        if (!shown(n.name)) return;
+        var col = playerColour(n.name, cs);
+        ctx.fillStyle = col;
+        for (var i = 0; i < n.cells.length; i += 3) {
+          var a = Math.min(0.85, Math.sqrt(n.cells[i + 2]) * 1.4);
+          if (a < 0.04 || !cellPath(n.cells[i], n.cells[i + 1])) continue;
+          ctx.globalAlpha = a; ctx.fill();
+        }
+      });
+      // Labels last, so no name's cells cover another's label.
+      ctx.globalAlpha = 1;
+      ctx.font = "11px system-ui, -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      (occView.now || []).forEach(function (n) {
+        if (!shown(n.name)) return;
+        var col = playerColour(n.name, cs), q = worldToScreen(n.x, n.z, 64), e = worldToScreen(n.x + 32, n.z, 64);
+        var rpx = Math.hypot(e.x - q.x, e.y - q.y);
+        ctx.strokeStyle = col; ctx.lineWidth = 2;
+        if (rpx > 3) { ctx.beginPath(); ctx.arc(q.x, q.y, rpx, 0, 6.2832); ctx.stroke(); }
+        if (state.scale < 0.8) return;
+        var label = n.name + " " + Math.round(100 * n.near32) + "%" +
+          (n.hidden >= 0.15 ? " · elsewhere " + Math.round(100 * n.hidden) + "%" : "");
+        var w = ctx.measureText(label).width + 8, y = q.y - Math.max(rpx, 4) - 6;
+        ctx.fillStyle = pal.surface1; ctx.globalAlpha = 0.85; ctx.fillRect(q.x - w / 2, y - 12, w, 15); ctx.globalAlpha = 1;
+        ctx.fillStyle = pal.text1; ctx.fillText(label, q.x, y);
+      });
+      // The area whose ranked list is open, if any.
+      if (occView.area) {
+        var c0 = worldToScreen(occView.area.x, occView.area.z, 64), c1 = worldToScreen(occView.area.x + occView.area.r, occView.area.z, 64);
+        ctx.strokeStyle = pal.text1; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
+        ctx.beginPath(); ctx.arc(c0.x, c0.y, Math.hypot(c1.x - c0.x, c1.y - c0.y), 0, 6.2832); ctx.stroke(); ctx.setLineDash([]);
       }
       ctx.restore();
     }
@@ -740,6 +821,23 @@ window.DV = window.DV || {};
     /* The position picked off the map for a calibration record. Drawn as a
        crosshair with a ring the size of the click's own precision, so an
        imprecise pick looks imprecise instead of looking like a fix. */
+    function drawRegions() {
+      function outlineRegion(r,label,draft) {
+        var corners=[[r.ax,r.az],[r.bx,r.az],[r.bx,r.bz],[r.ax,r.bz]].map(function(p){return worldToScreen(p[0],p[1],64);});
+        ctx.save();ctx.beginPath();corners.forEach(function(p,i){if(i)ctx.lineTo(p.x,p.y);else ctx.moveTo(p.x,p.y);});ctx.closePath();
+        ctx.fillStyle=pal.players;ctx.globalAlpha=draft ? .12 : .08;ctx.fill();ctx.globalAlpha=1;
+        ctx.strokeStyle=pal.players;ctx.lineWidth=2;ctx.setLineDash([7,4]);ctx.stroke();ctx.setLineDash([]);
+        var minX=Math.min.apply(null,corners.map(function(p){return p.x;})),maxX=Math.max.apply(null,corners.map(function(p){return p.x;}));
+        var minY=Math.min.apply(null,corners.map(function(p){return p.y;})),maxY=Math.max.apply(null,corners.map(function(p){return p.y;}));
+        if(maxX<0 || minX>state.w || maxY<0 || minY>state.h){ctx.restore();return;}
+        ctx.font="12px sans-serif";ctx.textAlign="left";ctx.textBaseline="alphabetic";
+        var width=Math.min(state.w-12,ctx.measureText(label).width+12),x=Math.max(6,Math.min(state.w-width-6,minX)),y=Math.max(20,Math.min(state.h-4,minY));
+        ctx.fillStyle=pal.surface1;ctx.fillRect(x,y-17,width,21);ctx.fillStyle=pal.text1;ctx.fillText(label,x+6,y-2,width-12);ctx.restore();
+      }
+      regions.forEach(function(r){if(DV.regions.visible(r,state.t0,state.t1,state.cursor))outlineRegion(r,r.players.join(" + ")+" · likely · manual",false);});
+      if(regionDraft)outlineRegion(regionDraft,"Unsaved region",true);
+    }
+
     function drawPicked() {
       if (!state.picked) return;
       var p = worldToScreen(state.picked.x, state.picked.z, 64);
@@ -764,44 +862,6 @@ window.DV = window.DV || {};
       ctx.restore();
     }
 
-    /* A place someone left running. Drawn as the extent it covers, dashed and
-       unfilled so it never competes with a player track, and deliberately in the
-       muted ink rather than a player colour -- nobody owns it. */
-    function drawHeldGround(tr, pts, col, isSel) {
-      var minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-      for (var j = 0; j < pts.length; j++) {
-        if (pts[j].tx < minX) minX = pts[j].tx;
-        if (pts[j].tx > maxX) maxX = pts[j].tx;
-        if (pts[j].tz < minZ) minZ = pts[j].tz;
-        if (pts[j].tz > maxZ) maxZ = pts[j].tz;
-      }
-      var c = worldToScreen((minX + maxX) / 2, (minZ + maxZ) / 2, 64);
-      var edge = worldToScreen((minX + maxX) / 2 + Math.max(48, (maxX - minX) / 2),
-                               (minZ + maxZ) / 2, 64);
-      var rpx = Math.min(300, Math.abs(edge.x - c.x));
-      ctx.save();
-      ctx.setLineDash([3, 4]);
-      ctx.strokeStyle = col;
-      ctx.lineWidth = isSel ? 2.5 : 1.5;
-      ctx.globalAlpha = isSel ? 0.95 : 0.55;
-      ctx.beginPath();
-      ctx.arc(c.x, c.y, Math.max(4, rpx), 0, 6.2832);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.beginPath();
-      ctx.moveTo(c.x - 4, c.y); ctx.lineTo(c.x + 4, c.y);
-      ctx.moveTo(c.x, c.y - 4); ctx.lineTo(c.x, c.y + 4);
-      ctx.stroke();
-      if (state.scale >= 1.5) {
-        ctx.font = "10px system-ui, -apple-system, sans-serif";
-        ctx.textAlign = "center";
-        ctx.globalAlpha = 0.8;
-        ctx.fillStyle = pal.text1;
-        ctx.fillText("held loaded", c.x, c.y - Math.max(4, rpx) - 4);
-      }
-      ctx.restore();
-    }
-
     /* A teleport or nether crossing is NOT a path, so it is drawn as a dashed
        hop with both ends marked -- never as a line the player walked. */
     function drawTrackEvents() {
@@ -810,9 +870,12 @@ window.DV = window.DV || {};
       ctx.setLineDash([4, 4]);
       for (var i = 0; i < trackEvents.length; i++) {
         var e = trackEvents[i];
-        if (e.endMs < state.t0 || e.ms > state.cursor) continue;
+        var filter = (state.trackFilter || "").toLowerCase();
+        if (filter && (e.player || "").toLowerCase().indexOf(filter) < 0) continue;
+        if (e.ms < state.t0 || e.endMs > Math.min(state.t1,state.cursor)) continue;
         var a = worldToScreen(e.fromTx, e.fromTz, 64);
         var b = worldToScreen(e.toTx, e.toTz, 64);
+        var evSel = state.selectedEvent === eventKey(e);
         /* Dash pattern carries confidence. A jump we can account for -- both ends
            by a public portal, a nether pace that works out, or a distance inside
            ender-pearl range -- gets an even dash: a real connection the player
@@ -820,22 +883,44 @@ window.DV = window.DV || {};
            so it never reads as an explained route. */
         var explained = !!e.explains;
         ctx.setLineDash(explained ? [5, 4] : [1, 5]);
-        // portal and stasis are named mechanisms; everything else is a jump we
-        // could not account for and stays on the alarming colour.
-        ctx.strokeStyle = (e.kind === "portal" || e.kind === "stasis") ? pal.warning : pal.critical;
-        ctx.lineWidth = explained ? 1.5 : 1;
-        ctx.globalAlpha = explained ? 0.85 : 0.5;
+        // a portal is a named mechanism; everything else is a jump we could not
+        // account for and stays on the alarming colour.
+        ctx.strokeStyle = e.byHand ? pal.players : e.kind === "portal" ? pal.warning : pal.critical;
+        ctx.lineWidth = evSel ? 3 : explained ? 1.5 : 1;
+        ctx.globalAlpha = evSel ? 1 : explained ? 0.85 : 0.5;
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
         ctx.lineTo(b.x, b.y);
         ctx.stroke();
         ctx.setLineDash([]);
+        /* BOTH ends, not just the arrival. A crossing is a claim about two
+           places, and marking only where they turned up left the departure
+           invisible -- which is most of "I cannot tell where this came from".
+           The open ring is the leaving end, the filled disc the arriving one,
+           so direction is readable without an arrowhead that would vanish at
+           low zoom. */
         ctx.fillStyle = ctx.strokeStyle;
-        ctx.beginPath(); ctx.arc(b.x, b.y, 3.5, 0, 6.2832); ctx.fill();
+        ctx.beginPath(); ctx.arc(a.x, a.y, evSel ? 5 : 3.5, 0, 6.2832); ctx.stroke();
+        ctx.beginPath(); ctx.arc(b.x, b.y, evSel ? 5 : 3.5, 0, 6.2832); ctx.fill();
+        if (evSel) {
+          /* The selected crossing says which way it went in words, because at
+             any zoom that fits both ends the two markers are specks. */
+          ctx.font = "10px system-ui, -apple-system, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillStyle = pal.text1;
+          ctx.globalAlpha = 1;
+          ctx.fillText("left " + M.fmtTime(e.ms), a.x, a.y - 9);
+          ctx.fillText("arrived " + M.fmtTime(e.endMs), b.x, b.y - 9);
+        }
         ctx.setLineDash([4, 4]);
       }
       ctx.restore();
     }
+
+    /* Events are rebuilt on every relink and carry no stable id of their own,
+       so selection is held as the pair of instants -- which IS what identifies
+       a crossing: when they left and when they arrived. */
+    function eventKey(e) { return e ? e.ms + ":" + e.endMs : ""; }
 
     /* ---------------------------------------------------- marker layer ---- */
 
@@ -1149,9 +1234,16 @@ window.DV = window.DV || {};
 
     /* ------------------------------------------------------------ interaction */
 
+    var regions = [], regionDraft = null, regionMode = false, regionDrag = null;
     var pointers = new Map(), dragged = false, pinch = null;
+    function regionBounds(a,b) { return {ax:Math.min(a.x,b.x),az:Math.min(a.z,b.z),bx:Math.max(a.x,b.x),bz:Math.max(a.z,b.z)}; }
 
     canvas.addEventListener("pointerdown", function (ev) {
+      if (regionMode && ev.button === 0 && !regionDrag && !pointers.size) {
+        var rect=canvas.getBoundingClientRect(),pt=pointAt(ev.clientX-rect.left,ev.clientY-rect.top);
+        regionDrag={id:ev.pointerId,start:pt,previous:regionDraft};regionDraft=regionBounds(pt,pt);canvas.setPointerCapture(ev.pointerId);invalidate();return;
+      }
+      if (regionDrag) { regionDraft=regionDrag.previous;regionDrag=null;regionMode=false;canvas.style.cursor="";invalidate();if(opts.onRegionCancel)opts.onRegionCancel();return; }
       canvas.setPointerCapture(ev.pointerId);
       pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, sx: ev.clientX, sy: ev.clientY });
       dragged = false;
@@ -1163,6 +1255,7 @@ window.DV = window.DV || {};
 
     canvas.addEventListener("pointermove", function (ev) {
       var rect = canvas.getBoundingClientRect();
+      if(regionDrag && regionDrag.id===ev.pointerId){regionDraft=regionBounds(regionDrag.start,pointAt(ev.clientX-rect.left,ev.clientY-rect.top));invalidate();return;}
       var prev = pointers.get(ev.pointerId);
 
       if (!prev) {
@@ -1192,6 +1285,13 @@ window.DV = window.DV || {};
     });
 
     function endPointer(ev) {
+      if(regionDrag && regionDrag.id===ev.pointerId){
+        var rect=canvas.getBoundingClientRect(),r=regionBounds(regionDrag.start,pointAt(ev.clientX-rect.left,ev.clientY-rect.top));
+        regionDraft=regionDrag.previous;regionDrag=null;regionMode=false;canvas.style.cursor="";invalidate();
+        if(ev.type==="pointerup" && r.bx-r.ax>.01 && r.bz-r.az>.01 && opts.onRegionSelect)opts.onRegionSelect(r);
+        else if(opts.onRegionCancel)opts.onRegionCancel();
+        return;
+      }
       var had = pointers.get(ev.pointerId);
       pointers.delete(ev.pointerId);
       if (pointers.size < 2) pinch = null;
@@ -1218,14 +1318,27 @@ window.DV = window.DV || {};
           var hit = api.trackAt(w.x, w.z);
           if (hit) {
             state.selectedTrack = hit.id;
+            state.selectedEvent = "";
             invalidate();
             opts.onTrackSelect(hit);
+            return;
+          }
+          /* Only after tracks. A crossing's line runs between two paths and
+             often over other ones; the path is the thing you are usually
+             pointing at, and the hop is reachable everywhere in between. */
+          var ev = api.eventAt(w.x, w.z);
+          if (ev && opts.onEventSelect) {
+            state.selectedEvent = eventKey(ev);
+            state.selectedTrack = null;
+            invalidate();
+            opts.onEventSelect(ev);
             return;
           }
         }
         var c = cellAt(px, py);
         state.selected = c;
         state.selectedTrack = null;
+        state.selectedEvent = "";
         invalidate();
         if (opts.onSelect) opts.onSelect(describe(c.tx, c.tz));
       }
@@ -1270,10 +1383,10 @@ window.DV = window.DV || {};
       return {
         tx: tx, tz: tz, world: wc, chunk: ch,
         inWindow: cell ? cell.n : 0,
-        total: all ? all.events.length : 0,
+        total: all ? all.globalCount === undefined ? all.events.length : all.globalCount : 0,
         lastMs: cell ? cell.lastMs : NaN,
         firstMs: cell ? cell.firstMs : NaN,
-        heat: cell ? cell.v : 0,
+        heat: cell ? cell.v * summaryFactor : 0,
         bin: cell ? heatBin(cell.v) : -1,
         image: pick,
         last: cell ? cell.last : null,
@@ -1320,7 +1433,7 @@ window.DV = window.DV || {};
       });
       return best.map(function (c) {
         var bpt = state.model ? state.model.blocksPerTile : M.BLOCKS_PER_TILE;
-        return { tx: c.tx, tz: c.tz, n: c.n, v: c.v, bin: heatBin(c.v),
+        return { tx: c.tx, tz: c.tz, n: c.n, v: c.v * summaryFactor, bin: heatBin(c.v),
                  lastMs: c.lastMs, world: M.tileWorld(c.tx, c.tz, bpt) };
       });
     }
@@ -1355,8 +1468,9 @@ window.DV = window.DV || {};
       set: function (patch) {
         var reheat = false;
         for (var k in patch) {
-          if (state[k] === patch[k]) continue;
-          state[k] = patch[k];
+          var value = k === "heatMetric" && patch[k] === "last" ? "recency" : patch[k];
+          if (state[k] === value) continue;
+          state[k] = value;
           if (k === "heatMetric" || k === "halfLifeMs" || k === "heatScale" || k === "tileKinds") reheat = true;
         }
         if (reheat) recomputeHeat();
@@ -1375,9 +1489,15 @@ window.DV = window.DV || {};
           var p = t[i].player;
           if (p && !seen[p]) { seen[p] = 1; names.push(p); }
         }
-        registerPlayers(names);
+        registerPlayers(state.model && state.model.globalPlayerNames || names);
         invalidate();
       },
+      setOccupancy: function (v) {
+        occView = v;
+        if (!hueCount) registerPlayers(state.model && state.model.globalPlayerNames || (v && v.now || []).map(function (n) { return n.name; }));
+        invalidate();
+      },
+      playerColour: function (name) { return playerColour(name, getComputedStyle(canvas)); },
       trackHue: trackHue,
       /* Nearest track to a world point, for click-to-inspect. Threshold scales
          with zoom so the target stays roughly finger-sized on screen. */
@@ -1398,7 +1518,8 @@ window.DV = window.DV || {};
           var prev = null;
           for (var j = 0; j < tr.points.length; j++) {
             var p = tr.points[j];
-            if (p.ms > state.cursor) break;
+            if (p.ms < state.t0) continue;
+            if (p.ms > Math.min(state.t1,state.cursor)) break;
             var d = prev ? segDist(wx, wz, prev.tx, prev.tz, p.tx, p.tz)
                          : Math.hypot(p.tx - wx, p.tz - wz);
             if (d < tol && d < bestD) { bestD = d; best = tr; }
@@ -1407,15 +1528,88 @@ window.DV = window.DV || {};
         }
         return best;
       },
+      /* Nearest crossing to a world point, hit-tested along the whole hop the
+         same way trackAt tests segments. Without this an event could be seen
+         and not touched: the panel that explains it was only reachable from
+         the track detail, which is the one place you are not looking when you
+         are trying to work out where a jump went. */
+      eventAt: function (wx, wz) {
+        if (!trackEvents) return null;
+        var filter = (state.trackFilter || "").toLowerCase();
+        var tol = Math.max(24, 14 / Math.max(0.05, state.scale) * 8);
+        var best = null, bestD = Infinity;
+        for (var i = 0; i < trackEvents.length; i++) {
+          var e = trackEvents[i];
+          if (filter && (e.player || "").toLowerCase().indexOf(filter) < 0) continue;
+          if (e.ms < state.t0 || e.endMs > Math.min(state.t1,state.cursor)) continue;
+          var d = segDist(wx, wz, e.fromTx, e.fromTz, e.toTx, e.toTz);
+          if (d < tol && d < bestD) { bestD = d; best = e; }
+        }
+        return best;
+      },
+      eventKey: eventKey,
+      selectEvent: function (e) {
+        state.selectedEvent = eventKey(e);
+        state.selectedTrack = null;
+        invalidate();
+      },
+      /* Put both ends of a crossing on screen at once. The two are routinely
+         thousands of blocks apart, so "where did this come from" cannot be
+         answered by panning at the zoom the arrival was being read at.
+
+         Takes WORLD BLOCKS and converts, because scale is pixels per TILE and
+         gx/gy are grid units -- the same confusion that had the tracks panel
+         centring a track eight times too far out. */
+      /* Grid units are world blocks over blocksPerTile, on BOTH axes -- the
+         negation that turns a tile row into a world z lives in the projection,
+         not here, which is why pointAt reads gy straight back as +z. Getting
+         that backwards puts the view an equal distance the wrong side of
+         spawn, which looks like the feature simply not working. */
+      fitWorld: function (x1, z1, x2, z2, padPx) {
+        var pad = padPx === undefined ? 70 : padPx;
+        var bpt = state.model ? state.model.blocksPerTile : M.BLOCKS_PER_TILE;
+        var w = Math.max(1, state.w - pad * 2), h = Math.max(1, state.h - pad * 2);
+        var dTx = Math.abs(x2 - x1) / bpt, dTz = Math.abs(z2 - z1) / bpt;
+        var s = Math.min(dTx > 0.01 ? w / dTx : Infinity, dTz > 0.01 ? h / dTz : Infinity);
+        state.scale = Math.max(0.4, Math.min(24, isFinite(s) ? s : state.scale));
+        state.gx = (x1 + x2) / 2 / bpt;
+        state.gy = (z1 + z2) / 2 / bpt;
+        invalidate();
+        if (opts.onView) opts.onView(view());
+      },
+      /* Centre on a WORLD position. centerOn takes TILE coordinates, which is
+         not what anything holding a track point has -- points are world blocks,
+         and passing them straight in put the view eight times too far out. */
+      centerWorld: function (wx, wz, scale) {
+        var bpt = state.model ? state.model.blocksPerTile : M.BLOCKS_PER_TILE;
+        state.gx = wx / bpt;
+        state.gy = wz / bpt;
+        if (scale) state.scale = Math.max(0.4, Math.min(96, scale));
+        invalidate();
+        if (opts.onView) opts.onView(view());
+      },
       /* Arm the next click to report a world position instead of selecting.
          One shot: it disarms itself on use or on a second press, so the map
          never sits in a mode the user has forgotten about. */
       setPickMode: function (on) {
+        if(on){if(regionDrag)regionDraft=regionDrag.previous;regionMode=false;regionDrag=null;}
         state.pickMode = !!on;
         canvas.style.cursor = state.pickMode ? "crosshair" : "";
         invalidate();
         return state.pickMode;
       },
+      setRegions: function(list){regions=list || [];invalidate();},
+      fitRegion: function(r){
+        var pts=[[r.ax,r.az],[r.ax,r.bz],[r.bx,r.az],[r.bx,r.bz]].map(function(p){var q=worldToScreen(p[0],p[1],64);return toGrid(q.x,q.y);});
+        var xs=pts.map(function(p){return p.gx;}),zs=pts.map(function(p){return p.gy;});
+        var x0=Math.min.apply(null,xs),x1=Math.max.apply(null,xs),z0=Math.min.apply(null,zs),z1=Math.max.apply(null,zs);
+        state.gx=(x0+x1)/2;state.gy=(z0+z1)/2;
+        state.scale=Math.max(.4,Math.min(24,Math.max(1,state.w-140)/Math.max(.01,x1-x0),Math.max(1,state.h-140)/Math.max(.01,z1-z0)));
+        invalidate();if(opts.onView)opts.onView(view());
+      },
+      setRegionDraft: function(r){regionDraft=r;invalidate();},
+      setRegionMode: function(on){regionMode=!!on;if(regionDrag)regionDraft=regionDrag.previous;regionDrag=null;if(on)state.pickMode=false;canvas.style.cursor=on?"crosshair":"";invalidate();return regionMode;},
+      regionMode: function(){return regionMode;},
       pickMode: function () { return !!state.pickMode; },
       /* The last picked point, drawn so what was recorded is visible on the map
          rather than only in a form field. */
@@ -1440,7 +1634,7 @@ window.DV = window.DV || {};
       },
       refreshPalette: function () { pal = readPalette(canvas); invalidate(); },
       clearImageCache: function () {
-        images.clear(); queue.length = 0;
+        images.clear();
         sessionStamp = Date.now();   // an explicit reload should really refetch
         invalidate();
       },
@@ -1451,7 +1645,7 @@ window.DV = window.DV || {};
       heatLegend: heatLegend,
       status: function () {
         return { cells: heatCount, max: heatMax, suppressedImages: suppressedImages,
-                 scale: state.scale, loading: inflight + queue.length,
+                 scale: state.scale, loading: images.loading(),
                  politicalLod: politicalLodUsed, politicalTiles: politicalDrawn };
       },
       zoomBy: function (f) { setScale(state.scale * f, state.w / 2, state.h / 2); }

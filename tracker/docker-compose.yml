@@ -52,5 +52,11 @@ services:
       # must not cost the guarantee above, that the viewer can never alter what
       # the tracker recorded. Its own directory keeps both.
       - ./calibration:/app/calibration
+      # Also writable, also its own mount, and NOT part of the one above.
+      # Calibration is what somebody saw with their own eyes and is what the
+      # pipeline is scored against; an override is somebody's conclusion drawn
+      # FROM the pipeline. Scoring the model against conclusions it suggested
+      # would read as accuracy and mean nothing, so the two never share a file.
+      - ./overrides:/app/overrides
     depends_on:
       - tracker

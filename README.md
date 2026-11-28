@@ -111,41 +111,6 @@ cp .env.example .env    # then fill it in
 docker compose up --build
 ```
 
-### Phantom viewer
-
-The CSVs open in Excel/Sheets, but **Phantom** ([`tracker/viewer/`](tracker/viewer/README.md)) is a
-dependency-free static page that plots them properly. `docker compose up -d` serves it
-alongside the tracker at <http://127.0.0.1:8080/viewer/> — same image, no extra build.
-
-To run the tracker without it, set `HEADLESS=true` (in `.env`, or for one run):
-
-```bash
-HEADLESS=true docker compose up -d
-```
-
-The viewer container then exits cleanly and stays stopped; the tracker is unaffected.
-It binds to loopback only, because it has no authentication and the CSVs contain player
-names — set `VIEWER_BIND=0.0.0.0` (and `VIEWER_PORT`) to reach it from your LAN.
-
-Without Docker, run it directly from the `tracker` folder:
-
-```bash
-python viewer/serve.py
-```
-
-A pan/zoom map of which tiles changed (heatmap or real tile art), the player count and
-join/leave feed on a shared timeline, arrow-key stepping through individual data points,
-replay at 1x-3600x forwards or backwards, and a live mode that follows the CSVs as the
-tracker appends to them. Desktop and mobile layouts.
-
-Its main job is to make the two sources comparable: tile timestamps come from **Dynmap's**
-clock and player timestamps from the **tracker host's**, and on the reference server those
-are ~17 s apart, so plotting both raw columns misaligns them and mis-orders events across
-sources. The viewer estimates the offset, corrects it, and flags the things that can make
-the picture lie — tracker downtime, poll outages that outlasted the feed's retention
-buffer, capped player-name samples, and snapshots whose roster contradicts their own count.
-See its [README](tracker/viewer/README.md) for the details.
-
 ---
 
 ## WIP Block Monitor
@@ -207,7 +172,6 @@ npm start
 
 ```
 tracker/         Tiny standalone Python poller (player count + chunk changes)
-tracker/viewer/  Phantom: static page for exploring the CSVs (map, timeline, replay)
 server/          Express API, Dynmap poller, change detector, Discord alerter, SQLite
 client/          React + Tailwind + Vite frontend
 data/            Persisted SQLite DB and alert images (gitignored)

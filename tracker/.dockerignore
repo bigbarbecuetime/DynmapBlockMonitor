@@ -6,3 +6,9 @@ __pycache__
 *.pyc
 # Never bake real server addresses or ports into an image.
 .env
+overrides
+# Gameplay captures, training artifacts and human calibration are host-only.
+# In particular, never send the multi-gigabyte QA cache to the Docker builder.
+testbed
+calibration
+tools

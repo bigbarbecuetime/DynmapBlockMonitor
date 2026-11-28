@@ -22,12 +22,16 @@ the two things the viewer actually benefits from:
 
 import argparse
 import csv
+from datetime import datetime
+import gzip
 import json
 import os
 import posixpath
 import re
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from functools import partial
@@ -66,6 +70,46 @@ CAL_ACTIVITIES = ("standing", "walking", "running", "mining", "building",
 CAL_MAX_ROWS = 20000
 CAL_MAX_BODY = 4096
 
+# A REVIEWER'S CONCLUSION, which is not the same kind of thing as calibration
+# above and is deliberately not stored with it.
+#
+# Calibration is ground truth: it comes from outside the system (a person who
+# was there, reading their own coordinates) and it is what the pipeline is
+# SCORED against. An override comes from a person reading the pipeline's own
+# output and saying "that one is Steve". Useful, often right, and completely
+# useless as a yardstick -- fold the two together and the scorer eventually
+# grades the model against conclusions the model itself suggested, which reads
+# as accuracy and is circular.
+#
+# So: its own directory, its own mount, its own file. tools/calibrate.js and the
+# roster scoreboard build with overrides switched OFF for the same reason.
+OVR_DIR = ROOT / "overrides"
+OVR_FILE = OVR_DIR / "overrides.csv"
+# bt/bx/bz are the SECOND anchor, and only a crossing has one. A track override
+# names one path; a crossing is a claim about two of them -- where the player
+# left and where they came back -- so it has to be pinned at both ends or it is
+# not saying anything about the same jump after the next rebuild.
+OVR_FIELDS = ["id", "kind", "scope", "time", "ax", "az", "player", "x", "z",
+              "bt", "bx", "bz", "mech",
+              "skew_ms", "delay_ms", "note", "created", "players"]
+# player = "this IS them", an assertion that propagates by elimination like any
+# other certainty. likely = "I think it is them", which only ever breaks a tie.
+# move  = "the disc centre is wrong, they were HERE".
+# link  = "these two paths are one player crossing", with how they did it.
+# unlink = "these two are not connected" -- the model drew a jump that is two
+#          different people, or a coincidence.
+OVR_KINDS = ("player", "likely", "move", "link", "unlink", "region")
+OVR_SCOPES = ("point", "track", "pair", "region")
+# How somebody got from one end to the other. Only mechanisms this map can
+# actually distinguish, plus "unknown" for a crossing the reviewer is sure of
+# without knowing the means. "portal" and "nether" are different claims: the
+# first says they used a specific pair of portals, the second only that the
+# distance works out at 8:1.
+OVR_MECHS = ("portal", "nether", "pearl", "command", "elytra", "boat", "unknown")
+OVR_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
+OVR_MAX_ROWS = 5000
+OVR_MAX_BODY = 4096
+
 # Outside data the viewer overlays, each pinned to one host and one shape of path.
 # Nothing here takes a caller-supplied host: these are proxied only because the
 # upstreams send no Access-Control-Allow-Origin, not to be a general fetcher.
@@ -75,6 +119,11 @@ NELT = "https://nelt.chipthrasher.com"    # nether highway + public portals
 
 def _truthy(value):
     return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _now_stamp():
+    """UTC, second resolution, same shape as every timestamp the tracker writes."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def dynmap_url():
@@ -103,6 +152,8 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path.startswith("/api/logs/"):
+            return self.api_log(path[len("/api/logs/"):])
         if path == "/api/images":
             return self.api_images()
         if path == "/api/markers":
@@ -113,6 +164,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.api_nelt(path[len("/api/nelt/"):])
         if path == "/api/calibration":
             return self.api_calibration_list()
+        if path == "/api/overrides":
+            return self.api_overrides_list()
         if path == "/api/config":
             # Same CORS problem as the markers, same fixed-host mitigation. This
             # carries each map type's worldtomap matrix, which is what lets the
@@ -129,6 +182,48 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     # ---- Range support ---------------------------------------------------
+
+    def api_log(self, name):
+        """Stream a fixed-size public log snapshot, compressed for remote viewers.
+
+        Browser workers own the full dataset; the UI receives only display slices.
+        No caller-supplied directory and no private/QA files are exposed here.
+        """
+        if name not in {"chunks.csv", "players.csv", "block_changes.csv", "feed_events.csv", "collection.csv"}:
+            return self._json_error(HTTPStatus.NOT_FOUND, "no such public log")
+        try:
+            source = (ROOT / "data" / name).open("rb")
+        except FileNotFoundError:
+            return self._json_error(HTTPStatus.NOT_FOUND, "log unavailable")
+        with source:
+            size = os.fstat(source.fileno()).st_size
+            zipped = "gzip" in self.headers.get("Accept-Encoding", "")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Log-Bytes", str(size))
+            self.send_header("Vary", "Accept-Encoding")
+            if zipped:
+                self.send_header("Content-Encoding", "gzip")
+            else:
+                self.send_header("Content-Length", str(size))
+            # gzip's encoded length is unknown until it finishes. Closing delimits
+            # the body without buffering a large file or blocking other requests.
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            output = gzip.GzipFile(fileobj=self.wfile, mode="wb", compresslevel=1, mtime=0) if zipped else self.wfile
+            try:
+                remaining = size
+                while remaining:
+                    block = source.read(min(65536, remaining))
+                    if not block:
+                        break  # client rejects a decoded length != X-Log-Bytes
+                    output.write(block)
+                    remaining -= len(block)
+            finally:
+                if zipped:
+                    output.close()
 
     def send_range(self):
         """Serve a byte range so live mode can tail an appending CSV cheaply."""
@@ -264,6 +359,17 @@ class Handler(SimpleHTTPRequestHandler):
         path = getattr(self, "path", "").split("?", 1)[0]
         if path == "/api/calibration":
             return self.api_calibration_add()
+        if path == "/api/overrides":
+            return self.api_overrides_put()
+        return self._json_error(HTTPStatus.NOT_FOUND, "no such endpoint")
+
+    def do_DELETE(self):
+        raw = getattr(self, "path", "")
+        path = raw.split("?", 1)[0]
+        if path == "/api/overrides":
+            query = raw.split("?", 1)[1] if "?" in raw else ""
+            ident = urllib.parse.parse_qs(query).get("id", [""])[0]
+            return self.api_overrides_delete(ident)
         return self._json_error(HTTPStatus.NOT_FOUND, "no such endpoint")
 
     @staticmethod
@@ -385,6 +491,204 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json_error(HTTPStatus.INTERNAL_SERVER_ERROR,
                                     "could not write calibration: %s" % e)
         return self._send_json({"ok": True})
+
+    # ---- overrides: the reviewer's own answers -----------------------------
+
+    def api_overrides_list(self):
+        return self._send_json({"records": self._read_overrides()})
+
+    @staticmethod
+    def _read_overrides():
+        rows = []
+        try:
+            with OVR_FILE.open("r", encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    if (row.get("id") or "").strip():
+                        rows.append({k: row.get(k, "") for k in OVR_FIELDS})
+        except FileNotFoundError:
+            pass
+        return rows
+
+    @staticmethod
+    def _write_overrides(rows):
+        """Rewrite the file whole, through a temp file and one rename.
+
+        Calibration appends because a calibration record is never edited -- it
+        is what somebody saw. An override IS edited: you change your mind about
+        who a track belongs to, or you clear it. Rewriting keeps one row per
+        override instead of a history the reader has to replay, and the rename
+        means a crash mid-write leaves the old file rather than half of a new
+        one. os.replace is atomic on both platforms this runs on.
+        """
+        OVR_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = OVR_FILE.with_suffix(".csv.tmp")
+        with tmp.open("w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=OVR_FIELDS)
+            w.writeheader()
+            for r in rows:
+                w.writerow({k: r.get(k, "") for k in OVR_FIELDS})
+        os.replace(str(tmp), str(OVR_FILE))
+
+    def api_overrides_put(self):
+        """Create or replace one override, keyed on its id.
+
+        DELIBERATELY NOT CHECKED HERE: whether the player was online, and
+        whether they could physically have got there. Both need the model --
+        the roster staleness rule (a sample stops describing the server when
+        the tracker stops watching) and the reachability check live in the
+        viewer's JS, and reimplementing either in Python would be two copies of
+        one rule, free to drift. Drift is exactly how a fifteen-day-old roster
+        came to be attached to this afternoon's tiles. So the page does the
+        semantic refusing, where the model is, and this end does what a storage
+        end can defend on its own: the shape of every field.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json_error(HTTPStatus.BAD_REQUEST, "bad Content-Length")
+        if length <= 0 or length > OVR_MAX_BODY:
+            return self._json_error(HTTPStatus.BAD_REQUEST,
+                                    "body must be 1..%d bytes" % OVR_MAX_BODY)
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception as e:
+            return self._json_error(HTTPStatus.BAD_REQUEST, "body is not JSON: %s" % e)
+        if not isinstance(payload, dict):
+            return self._json_error(HTTPStatus.BAD_REQUEST, "expected a JSON object")
+
+        ident = str(payload.get("id", "")).strip()
+        if not OVR_ID_RE.match(ident):
+            return self._json_error(HTTPStatus.BAD_REQUEST, "id must be 6-40 chars of [A-Za-z0-9_-]")
+        kind = str(payload.get("kind", "")).strip().lower()
+        if kind not in OVR_KINDS:
+            return self._json_error(HTTPStatus.BAD_REQUEST,
+                                    "kind must be one of: %s" % ", ".join(OVR_KINDS))
+        scope = str(payload.get("scope", "")).strip().lower()
+        if scope not in OVR_SCOPES:
+            return self._json_error(HTTPStatus.BAD_REQUEST,
+                                    "scope must be one of: %s" % ", ".join(OVR_SCOPES))
+        # A move is a correction to ONE position estimate. Applied to a whole
+        # track it would translate every point by the same amount, which claims
+        # the error is a constant offset -- it is not, the estimate is a
+        # centroid of whatever was loaded and each one is wrong its own way.
+        if kind == "move" and scope != "point":
+            return self._json_error(HTTPStatus.BAD_REQUEST, "a move applies to one point")
+        if kind in ("link", "unlink") and scope != "pair":
+            return self._json_error(HTTPStatus.BAD_REQUEST, "a crossing applies to a pair of ends")
+        if (kind == "region") != (scope == "region"):
+            return self._json_error(HTTPStatus.BAD_REQUEST, "a region requires region scope and kind")
+        stamp = str(payload.get("time", "")).strip()
+        if not STAMP_RE.match(stamp):
+            return self._json_error(HTTPStatus.BAD_REQUEST, "time must be YYYY-MM-DDTHH:MM:SSZ")
+
+        pair = kind in ("link", "unlink", "region")
+        bstamp = str(payload.get("bt", "")).strip()
+        if pair:
+            if not STAMP_RE.match(bstamp):
+                return self._json_error(HTTPStatus.BAD_REQUEST, "bt must be YYYY-MM-DDTHH:MM:SSZ")
+            # A crossing goes somewhere. Both ends at the same instant is not a
+            # jump, it is one moment named twice.
+            if bstamp <= stamp:
+                return self._json_error(HTTPStatus.BAD_REQUEST, "bt must be after time")
+        else:
+            bstamp = ""
+
+        vals = {}
+        # ax/az anchor the override to the data instead of to a track id, which
+        # is a build-local counter and means nothing across a rebuild.
+        needed = ["ax", "az"] + (["x", "z"] if kind == "move" else []) + \
+                 (["bx", "bz"] if pair else [])
+        for axis in needed:
+            try:
+                vals[axis] = float(payload.get(axis))
+            except (TypeError, ValueError):
+                return self._json_error(HTTPStatus.BAD_REQUEST, "%s must be a number" % axis)
+            if not -30e6 <= vals[axis] <= 30e6:
+                return self._json_error(HTTPStatus.BAD_REQUEST, "%s is outside the world border" % axis)
+
+        players = []
+        if kind == "region":
+            try:
+                datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+                datetime.strptime(bstamp, "%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                return self._json_error(HTTPStatus.BAD_REQUEST, "region times must be valid UTC dates")
+            supplied = payload.get("players")
+            if not isinstance(supplied, list) or not 2 <= len(supplied) <= 16 or any(not isinstance(p, str) or not NAME_RE.fullmatch(p) for p in supplied):
+                return self._json_error(HTTPStatus.BAD_REQUEST, "region requires 2-16 player names")
+            if len({p.lower() for p in supplied}) != len(supplied):
+                return self._json_error(HTTPStatus.BAD_REQUEST, "region player names must be different")
+            players = supplied
+            if vals["ax"] >= vals["bx"] or vals["az"] >= vals["bz"]:
+                return self._json_error(HTTPStatus.BAD_REQUEST, "region must have positive width and height")
+        player = str(payload.get("player", "")).strip()
+        if kind in ("player", "likely"):
+            if not NAME_RE.match(player):
+                return self._json_error(HTTPStatus.BAD_REQUEST, "player must be 1-32 chars of [A-Za-z0-9_]")
+        elif kind == "link" and player:
+            # Optional on a link: naming a crossing is also naming who made it,
+            # but a reviewer can be sure two paths join without being sure whose.
+            if not NAME_RE.match(player):
+                return self._json_error(HTTPStatus.BAD_REQUEST, "player must be 1-32 chars of [A-Za-z0-9_]")
+        else:
+            player = ""
+
+        mech = str(payload.get("mech", "")).strip().lower()
+        if kind == "link":
+            if not mech:
+                mech = "unknown"
+            if mech not in OVR_MECHS:
+                return self._json_error(HTTPStatus.BAD_REQUEST,
+                                        "mech must be one of: %s" % ", ".join(OVR_MECHS))
+        else:
+            mech = ""
+
+        # Provenance, so a stale anchor can be recognised rather than silently
+        # binding to the wrong point: both of these shift every slice midpoint
+        # and every position in the build.
+        nums = {}
+        for key in ("skew_ms", "delay_ms"):
+            try:
+                nums[key] = int(float(payload.get(key, 0) or 0))
+            except (TypeError, ValueError):
+                return self._json_error(HTTPStatus.BAD_REQUEST, "%s must be a number" % key)
+        note = str(payload.get("note", ""))[:200].replace("\n", " ").replace("\r", " ")
+
+        rows = [r for r in self._read_overrides() if r.get("id") != ident]
+        if len(rows) >= OVR_MAX_ROWS:
+            return self._json_error(HTTPStatus.INSUFFICIENT_STORAGE,
+                                    "overrides file is at its %d row cap" % OVR_MAX_ROWS)
+        record = {"id": ident, "kind": kind, "scope": scope, "time": stamp,
+                  "ax": vals["ax"], "az": vals["az"], "player": player,
+                  "x": vals.get("x", ""), "z": vals.get("z", ""),
+                  "bt": bstamp, "bx": vals.get("bx", ""), "bz": vals.get("bz", ""),
+                  "mech": mech,
+                  "skew_ms": nums["skew_ms"], "delay_ms": nums["delay_ms"],
+                  "note": note, "created": _now_stamp(),
+                  "players": json.dumps(players) if kind == "region" else ""}
+        rows.append(record)
+        rows.sort(key=lambda r: (str(r.get("time")), str(r.get("id"))))
+        try:
+            self._write_overrides(rows)
+        except OSError as e:
+            return self._json_error(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                    "could not write overrides: %s" % e)
+        return self._send_json({"ok": True, "record": record})
+
+    def api_overrides_delete(self, ident):
+        ident = (ident or "").strip()
+        if not OVR_ID_RE.match(ident):
+            return self._json_error(HTTPStatus.BAD_REQUEST, "id must be 6-40 chars of [A-Za-z0-9_-]")
+        rows = self._read_overrides()
+        keep = [r for r in rows if r.get("id") != ident]
+        if len(keep) == len(rows):
+            return self._json_error(HTTPStatus.NOT_FOUND, "no override with id %s" % ident)
+        try:
+            self._write_overrides(keep)
+        except OSError as e:
+            return self._json_error(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                    "could not write overrides: %s" % e)
+        return self._send_json({"ok": True, "removed": ident})
 
     def _send_json(self, obj):
         body = json.dumps(obj).encode("utf-8")

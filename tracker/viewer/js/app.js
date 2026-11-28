@@ -18,7 +18,7 @@
   var $ = function (id) { return document.getElementById(id); };
 
   var state = {
-    chunkRows: [], playerRows: [],
+    chunkRows: [], playerRows: [], blockChangeRows: [], feedEventRows: [], collectionRows: [],
     model: null,
     skewOverride: null,      // null = estimate from the data
     blocksPerTile: 8,
@@ -26,18 +26,38 @@
     dataBase: "../data",
     mapType: null,           // null = let the model pick the most-logged type
     mapConfigs: null,        // per-map projection matrices, for height inference
-    tracks: null, trackScore: null, trackEvents: null, selectedTrackId: null,
+    // tracks: built from the whole log. trackView: the window's slice of it.
+    tracks: null, trackView: null, trackScore: null, trackEvents: null, selectedTrackId: null,
+    selectedEvent: null,     // the crossing whose panel is open, if any
+    // The reviewer's own answers, parsed. state.overrideStamp changes whenever
+    // one is written, which is what makes the track layer rebuild around it.
+    overrides: [], overrideStamp: 0, overrideError: "",
     portals: null, highways: null,
     politicalOn: false, politicalDate: '', politicalDates: null, politicalTiles: {},
     parseCache: {},          // memoised row parse, reused across rebuilds
     live: false, livePollMs: 5000, liveTimer: 0,
-    tailChunks: null, tailPlayers: null,
+    tailChunks: null, tailPlayers: null, tailBlocks: null, tailFeed: null, tailCollection: null,
     historical: null,
-    loadedFrom: "",
+    loadedFrom: "", auxiliaryFiles: [],
     lastError: ""
   };
 
-  var map, timeline, transport;
+  var map, timeline, transport, regionUI;
+  var compute = DV.compute.create(), buildRevision = 0, loadRevision = 0;
+  var buildRunning = false, queuedBuild = null;
+  var historyViewTimer = 0, liveGeneration = 0;
+  var applyingModel = false;
+
+  function modelOptions() {
+    return {liveEdgeMs:state.live ? Date.now() : 0, skewMs:state.skewOverride,
+      blocksPerTile:state.blocksPerTile,mapType:state.mapType,mapConfigs:state.mapConfigs};
+  }
+
+  /* Open on recent data. Older history is an explicit, bounded read, so a long
+     running collector never turns every Live poll into a whole-history build. */
+  var DEFAULT_WINDOW_MS = 6 * 3600 * 1000;
+  /* A transfer budget, not a promised duration; the source note reports scope. */
+  var FIRST_READ_BYTES = 512 * 1024;
 
   /* ------------------------------------------------------------- settings -- */
 
@@ -50,7 +70,7 @@
         halfLifeMs: map.get("halfLifeMs"), imageSource: map.get("imageSource"),
         fillContext: map.get("fillContext"), showGrid: map.get("showGrid"), showRuler: map.get("showRuler"),
         showMarkers: map.get("showMarkers"), tileKinds: map.get("tileKinds"),
-        showPortals: map.get("showPortals"), showTracks: map.get("showTracks"), politicalOn: !!state.politicalOn,
+        showPortals: map.get("showPortals"), showTracks: map.get("showTracks"), showOccupancy: map.get("showOccupancy"), politicalOn: !!state.politicalOn,
         trackFilter: map.get("trackFilter"),
         skewOverride: state.skewOverride, blocksPerTile: state.blocksPerTile, mapType: state.mapType,
         corrWindowMs: state.corrWindowMs, dataBase: state.dataBase, livePollMs: state.livePollMs,
@@ -83,23 +103,60 @@
   /* ----------------------------------------------------------- data loading */
 
   function rebuild(keepView) {
+    // Coalesce requests while a build is running. Rendering and polling can
+    // continue using the last complete model; an obsolete answer is never shown.
+    var revision = ++buildRevision;
+    return new Promise(function (resolve, reject) {
+      if (queuedBuild) queuedBuild.resolve(false);
+      queuedBuild = {keepView: keepView, revision: revision, resolve: resolve, reject: reject};
+      runBuild();
+    });
+  }
+
+  function runBuild() {
+    if (buildRunning || !queuedBuild) return;
+    var job = queuedBuild; queuedBuild = null; buildRunning = true;
+    var started = performance.now();
+    var options = {
+      liveEdgeMs: state.live ? Date.now() : 0, skewMs: state.skewOverride,
+      blocksPerTile: state.blocksPerTile, mapType: state.mapType, mapConfigs: state.mapConfigs,
+      blockChangeRows: state.blockChangeRows, feedEventRows: state.feedEventRows,
+      collectionRows: state.collectionRows
+    };
+    var w = transport ? transport.window() : {t0:0,t1:Infinity};
+    var result = state.historyReady ? compute.run("historyModel", {options:modelOptions(),from:w.t0,
+      to:transport.windowFollow ? Infinity : w.t1,timesVersion:state.datasetVersion,
+      heat:{cursor:transport.cursor,metric:map.get("heatMetric"),halfLifeMs:map.get("halfLifeMs"),kinds:map.get("tileKinds"),corrWindowMs:state.corrWindowMs}})
+      : compute ? compute.run("model", {chunks: state.chunkRows, players: state.playerRows, options: options})
+      : Promise.resolve().then(function () { options.cache = state.parseCache; return M.build(state.chunkRows, state.playerRows, options); });
+    result.then(function (m) {
+      if (job.revision !== buildRevision) { job.resolve(false); return; }
+      if (compute) DV.compute.wireModel(m);
+      if (m.historyRange) {
+        if (!m.timelineTimes && state.model) m.timelineTimes = state.model.timelineTimes;
+        state.datasetVersion = m.datasetVersion;
+        state.historyLoading = state.historyRangeLoading = false;
+      }
+      document.body.dataset.modelComputeMs = String(Math.round(performance.now() - started));
+      applyModel(m, job.keepView);
+      if (m.historyRange) updateSourceNote();
+      job.resolve(true);
+    }).catch(function (e) {
+      state.lastError = e.message || String(e); setStatus("err", state.lastError);
+      // Event handlers also rebuild, and do not consume a returned promise.
+      console.error("viewer build failed", e); job.resolve(false);
+    }).finally(function () { buildRunning = false; runBuild(); });
+  }
+
+  function applyModel(model, keepView) {
+    var started = performance.now();
+    applyingModel = true;
+    try {
     var prevWindow = transport ? transport.window() : null;
     var prevBounds = state.model ? state.model.bounds : null;
     var prevView = timeline ? timeline.view() : null;
 
-    state.model = M.build(state.chunkRows, state.playerRows, {
-      skewMs: state.skewOverride,
-      blocksPerTile: state.blocksPerTile,
-      mapType: state.mapType,
-      // Lets the model prefer an OVERHEAD projection as its frame rather than
-      // whichever map merely logged the most tiles.
-      mapConfigs: state.mapConfigs,
-      /* Reused across rebuilds so a live poll only parses the rows that arrived,
-         instead of re-running a regex and a URL split over every row in the file.
-         Safe because the row arrays are appended to in place -- see the PARSE
-         CACHE note in model.js. */
-      cache: state.parseCache
-    });
+    state.model = model;
     state.model.stamp = Date.now();
 
     transport.setModel(state.model);
@@ -108,19 +165,30 @@
 
     if (!keepView) {
       var b = state.model.bounds;
-      transport.setWindow(b.minMs, b.maxMs);
-      timeline.setView(b.minMs, b.maxMs);
+      /* OPEN ON THE RECENT PAST, not on everything.
+         A log that has been running for weeks opens as a timeline where an
+         evening is four pixels wide and every panel is counting a fortnight of
+         rows to answer a question about right now. The window is the user's to
+         widen -- Home and the range box do it in one action -- but the first
+         thing on screen should be the part that is still happening. */
+      var from = isFinite(b.maxMs) ? Math.max(b.minMs, b.maxMs - DEFAULT_WINDOW_MS) : b.minMs;
+      transport.setWindow(from, b.maxMs);
+      transport.setWindowFollow(true);
+      timeline.setView(from, b.maxMs);
       map.fit();
     } else if (prevWindow) {
-      transport.setWindow(prevWindow.t0, transport.follow ? state.model.bounds.maxMs : prevWindow.t1, true);
-      if (transport.follow && prevBounds && prevView) slideView(prevBounds, prevView);
+      transport.setWindow(prevWindow.t0, transport.windowFollow ? state.model.bounds.maxMs : prevWindow.t1, true,true);
+      if (transport.follow && transport.windowFollow && prevBounds && prevView) slideView(prevBounds, prevView);
     }
     applyMapProjection();
     syncMapTypeUI();
     syncSkewUI();
+    } finally { applyingModel = false; }
     renderSlow();
     renderFast();
     updateStatus();
+    document.body.dataset.modelApplyMs = String(Math.round(performance.now() - started));
+    if (!document.body.dataset.firstModelMs) document.body.dataset.firstModelMs = String(Math.round(performance.now()));
   }
 
   /* Live appends extend the data past the right edge of the timeline's view. The
@@ -140,22 +208,88 @@
   }
 
   function loadFromServer() {
+    var load = ++loadRevision;
+    ++buildRevision; // Reject answers built for the previous source.
+    state.wantLive = state.live || state.wantLive;
+    state.historyReady = state.historyLoading = state.historyRangeLoading = false;
+    state.datasetVersion = null;
+    state.loading = true;
+    stopLive();
     var base = state.dataBase.replace(/\/+$/, "");
-    state.tailChunks = new DV.csv.Tailer(base + "/chunks.csv");
+    /* The recent end of chunks.csv first. players.csv is a step function that
+       only gets a row when the roster changes -- a hundred kilobytes for weeks
+       of history -- so it is read whole and the roster is complete from the
+       start, which is what attribution needs. */
+    state.tailChunks = new DV.csv.Tailer(base + "/chunks.csv", { tailBytes: FIRST_READ_BYTES });
     state.tailPlayers = new DV.csv.Tailer(base + "/players.csv");
+    state.tailBlocks = new DV.csv.Tailer(base + "/block_changes.csv", { tailBytes: FIRST_READ_BYTES });
+    state.tailFeed = new DV.csv.Tailer(base + "/feed_events.csv", { tailBytes: FIRST_READ_BYTES });
+    state.tailCollection = new DV.csv.Tailer(base + "/collection.csv", { tailBytes: FIRST_READ_BYTES });
+    state.blockChangeRows = [];
+    state.feedEventRows = [];
+    state.collectionRows = [];
+    state.backfilled = false;
+    state.historyComplete = false;
+    $("historyBtn").hidden = true;
     setStatus("loading", "loading…");
 
     /* Reading the files and rendering them are reported separately on purpose:
        a rendering bug used to surface as "could not read the CSVs", which sends
        you looking at the wrong thing entirely. */
     var HANDLED = {};
-    return Promise.all([state.tailChunks.poll(), state.tailPlayers.poll()])
+    /* Draw what has arrived, while the rest is still arriving. A first read of
+       26 MB over a remote link takes minutes, and a blank page for those minutes
+       is indistinguishable from a broken one. Throttled to a second: a rebuild
+       is not free and the point is to show progress, not to animate it. */
+    var lastPaint = 0, seen = 0, partial = [];
+    function onRows(rows) {
+      if (load !== loadRevision) return;
+      if (!rows.length) return;
+      push(partial, rows);
+      seen += rows.length;
+      var now = Date.now();
+      if (now - lastPaint < 1500) return;
+      lastPaint = now;
+      setStatus("loading", "loading… " + seen.toLocaleString() + " rows");
+      /* Draw what is in hand. Only once the roster has arrived -- players.csv is
+         small and lands first -- because a model built with tiles and no players
+         has nobody to attribute anything to and would flash a mapful of
+         unexplained activity before correcting itself. */
+      if (state.playerRows && state.playerRows.length && partial.length > 200) {
+        try {
+          state.chunkRows = partial.slice();
+          rebuild(false).then(function (ok) { if (ok && load === loadRevision) hideDrop(); });
+        } catch (e) { /* a partial log can be anything; never let it kill the load */ }
+      }
+    }
+    /* The roster first, on its own. It is small -- a row only when somebody
+       joins or leaves, so weeks fit in a hundred kilobytes -- and every partial
+       draw of the tiles below needs it to have somebody to attribute activity
+       to. Started before the tiles rather than alongside them so it is already
+       in hand when the first tiles stream in. */
+    var players = state.tailPlayers.poll().then(function (p) {
+      if (load !== loadRevision) throw HANDLED;
+      state.playerRows = p.rows;
+      return p;
+    });
+    return players
+      .then(function () { return Promise.all([state.tailChunks.poll(onRows), players,
+        state.tailBlocks.poll().catch(function () { return { rows: [] }; }),
+        state.tailFeed.poll().catch(function () { return { rows: [] }; }),
+        state.tailCollection.poll().catch(function () { return {rows: []}; })]); })
       .then(function (r) {
+        if (load !== loadRevision) throw HANDLED;
         state.chunkRows = r[0].rows;
         state.playerRows = r[1].rows;
+        state.blockChangeRows = r[2].rows;
+        state.feedEventRows = r[3].rows;
+        state.collectionRows = r[4].rows;
         state.loadedFrom = "server (" + base + ")";
+        state.auxiliaryFiles = [];
+        state.partialLoad = r.some(function (v) { return !!v.partial; });
         state.lastError = "";
       }, function (e) {
+        if (load !== loadRevision) return Promise.reject(HANDLED);
         state.lastError = e.message || String(e);
         setStatus("err", "load failed");
         $("dropErr").textContent = "Could not read the CSVs from " + base + ": " + state.lastError +
@@ -169,16 +303,25 @@
         return Promise.reject(HANDLED);
       })
       .then(function () {
-        rebuild(false);
-        hideDrop();
-        return probeHistorical(base);
+        return rebuild(false).then(function (ok) {
+          if (!ok || load !== loadRevision) return false;
+          hideDrop(); updateSourceNote();
+          state.loading = false;
+          if (state.wantLive) { state.wantLive = false; startLive(); }
+          $("historyBtn").hidden = !state.partialLoad;
+          if (compute) beginFullHistory(load,base);
+          // Optional services must not gate readiness or Live. Start each one
+          // independently; a hung image index cannot delay map configuration.
+          [function () { return probeHistorical(base); }, loadMarkers, loadMapConfig,
+            loadPoliticalDates, loadNelt].forEach(function (fn) {
+              Promise.resolve().then(fn).catch(function (e) { console.warn("viewer overlay unavailable", e); });
+            });
+          return true;
+        });
       })
-      .then(loadMarkers)
-      .then(loadMapConfig)
-      .then(loadPoliticalDates)
-      .then(loadNelt)
-      .then(function () { return true; })          // loaded and drawn
       .catch(function (e) {
+        if (load !== loadRevision) return false;
+        state.loading = false;
         if (e === HANDLED) return false;
         console.error("viewer render failed", e);
         state.lastError = e && e.message ? e.message : String(e);
@@ -188,6 +331,38 @@
         showDrop();
         return false;
       });
+  }
+
+  function beginFullHistory(load, base) {
+    state.historyLoading = true; updateStatus(); updateSourceNote();
+    var url = new URL(base,location.href), api = url.pathname.replace(/\/$/, "") === "/data" ? url.origin + "/api/logs/" : null;
+    compute.run("historyLoad",{base:url.href.replace(/\/$/, ""),api:api},function () {
+      if (load === loadRevision) updateStatus();
+    }).then(function () {
+      if (load !== loadRevision) return;
+      // The worker's tailers start at each exact full snapshot byte offset.
+      // Discard outstanding UI-tail replies instead of ingesting history twice.
+      liveGeneration++; if (state.liveTimer) clearTimeout(state.liveTimer);
+      state.historyReady = state.historyComplete = true;
+      $("historyBtn").hidden = true;
+      return rebuild(true).then(function () { if (state.live && load === loadRevision) tickLive(); });
+    }).catch(function (e) {
+      if (load !== loadRevision) return;
+      state.historyLoading = false; state.lastError = "full history: " + (e.message || e);
+      updateStatus(); updateSourceNote();
+    });
+  }
+
+  function ensureHistoryRange() {
+    if (!state.historyReady || !state.model || !state.model.historyRange || historyViewTimer) return;
+    var w = transport.window(), r = state.model.historyRange;
+    var m = state.model, s = m.heatSummary, c = transport.cursor, corr = m.correlationRange;
+    var summaryOK = !s || s.from === w.t0 && (s.to === Infinity || s.to === w.t1) && Math.floor(s.until/1000) === Math.floor(Math.min(c,w.t1)/1000) &&
+      s.metric === map.get("heatMetric") && s.halfLifeMs === map.get("halfLifeMs") && s.kinds === map.get("tileKinds");
+    var correlationOK = corr && c-state.corrWindowMs >= corr.from && c <= corr.to;
+    if (w.t0 >= r.from && w.t1 <= r.to && summaryOK && correlationOK) return;
+    state.historyRangeLoading = true;
+    historyViewTimer = setTimeout(function () { historyViewTimer = 0; rebuild(true); },120);
   }
 
   /* Historical tile images are only usable if we can find out which ones exist:
@@ -367,31 +542,44 @@
   function ingestText(text, hintName) {
     var parsed = DV.csv.parse(text);
     var f = parsed.fields.join(",");
-    if (/tile/.test(f)) { state.chunkRows = parsed.rows; return "chunks"; }
-    if (/player|count/.test(f)) { state.playerRows = parsed.rows; return "players"; }
+    var kind = DV.csv.kind(parsed.fields);
+    if (kind === "truth") throw new Error("QA truth logs are for scoring, not tracking evidence.");
+    if (kind === "auxiliary") return kind;
+    if (kind === "collection") { state.collectionRows = parsed.rows; return kind; }
+    if (kind === "feed") { state.feedEventRows = parsed.rows; return kind; }
+    if (kind === "blocks") { state.blockChangeRows = parsed.rows; return kind; }
+    if (kind === "chunks") { state.chunkRows = parsed.rows; return kind; }
+    if (kind === "players") { state.playerRows = parsed.rows; return kind; }
     throw new Error("Unrecognised CSV header in " + (hintName || "file") + ": " + f);
   }
 
   function markDropFile(kind, name) {
+    if (kind === "blocks" || kind === "feed" || kind === "collection" || kind === "auxiliary") return;
     var box = kind === "chunks" ? $("dropChunks") : $("dropPlayers");
     box.classList.add("is-loaded");
     box.querySelector(".name").textContent = name;
   }
 
   function handleFiles(files) {
-    var jobs = [];
+    var jobs = [], auxiliary = [];
     for (var i = 0; i < files.length; i++) {
       (function (file) {
         jobs.push(readFile(file).then(function (text) {
           var kind = ingestText(text, file.name);
+          if (kind === "auxiliary") auxiliary.push(file.name);
           markDropFile(kind, file.name);
           return kind;
         }));
       })(files[i]);
     }
-    return Promise.all(jobs).then(function () {
+    return Promise.all(jobs).then(function (kinds) {
+      if (kinds.length && kinds.every(function (kind) { return kind === "auxiliary"; })) {
+        $("dropErr").textContent = "These are auxiliary logs. Load chunks.csv and players.csv to view tracking.";
+        return;
+      }
       stopLive();
       state.loadedFrom = "local files";
+      state.auxiliaryFiles = auxiliary;
       state.tailChunks = state.tailPlayers = null;
       state.historical = null;
       map.setHistorical(null);
@@ -405,7 +593,35 @@
 
   /* ------------------------------------------------------------ live mode -- */
 
+  /* Read one earlier batch on request, across every tailed evidence source.
+     Preserve the current view and leave model construction to the worker. */
+  function startBackfill() {
+    if (state.backfilled || !state.tailChunks || !state.partialLoad) return Promise.resolve();
+    var load = loadRevision;
+    state.backfilled = true;
+    $("historyBtn").disabled = true;
+    setStatus("loading", "reading the earlier history…");
+    var sources = [[state.tailChunks, "chunkRows"], [state.tailBlocks, "blockChangeRows"],
+      [state.tailFeed, "feedEventRows"], [state.tailCollection, "collectionRows"]];
+    return Promise.all(sources.map(function (pair) {
+      if (!pair[0]) return;
+      return pair[0].backfill(null, FIRST_READ_BYTES).then(function (out) {
+        if (load === loadRevision && out.rows.length) state[pair[1]] = out.rows.concat(state[pair[1]]);
+      }).catch(function (e) { if (load === loadRevision) state.lastError = "earlier history: " + (e.message || e); });
+    })).then(function () {
+      if (load !== loadRevision) return;
+      state.historyComplete = sources.every(function (pair) { return !pair[0] || pair[0].startByte <= pair[0].headerBytes; });
+      return rebuild(true);
+    }).finally(function () {
+      if (load !== loadRevision) return;
+      state.backfilled = false; $("historyBtn").disabled = false;
+      $("historyBtn").hidden = state.historyComplete; updateSourceNote();
+    });
+  }
+
   function startLive() {
+    if (state.loading) { state.wantLive = true; return true; }
+    if (state.live) return true;
     if (!state.tailChunks) {
       // Live follow needs an HTTP source; local file handles are a snapshot.
       $("dropErr").textContent = "Live mode needs the CSVs served over HTTP. Use “Load from server”.";
@@ -414,6 +630,10 @@
     }
     state.live = true;
     $("liveBtn").setAttribute("aria-pressed", "true");
+    /* Extend BEFORE pinning: setFollow puts the cursor on bounds.maxMs, and the
+       whole point of pressing Live is to be taken to now rather than to the last
+       row -- which during a quiet stretch can be an hour behind it. */
+    if (state.model) state.model.extendLive(Date.now());
     transport.setFollow(true);
     tickLive();
     return true;
@@ -429,13 +649,28 @@
 
   function tickLive() {
     if (!state.live) return;
+    var load = loadRevision, generation = liveGeneration;
+    if (state.historyReady) {
+      compute.run("historyPoll",{}).then(function (r) {
+        if (load !== loadRevision || generation !== liveGeneration) return;
+        state.lastError = (r.errors || []).join("; ");
+        if (r.added) return rebuild(true);
+        advanceLive();
+      }).catch(function (e) { state.lastError = e.message || String(e); updateStatus(); })
+        .finally(function () { if (state.live && load === loadRevision && generation === liveGeneration) state.liveTimer = setTimeout(tickLive,state.livePollMs); });
+      return;
+    }
     /* allSettled, NOT all: a Tailer that resolved has ALREADY advanced its byte
        cursor past the rows it handed back, so those rows exist nowhere else. With
        Promise.all, one file's rejection skipped the success handler and dropped
        the other file's rows permanently -- the next poll asks from the advanced
        offset and never sees them again. Each source is applied on its own. */
-    Promise.allSettled([state.tailChunks.poll(), state.tailPlayers.poll()])
+    Promise.allSettled([state.tailChunks.poll(), state.tailPlayers.poll(),
+      state.tailBlocks ? state.tailBlocks.poll() : Promise.resolve({rows: []}),
+      state.tailFeed ? state.tailFeed.poll() : Promise.resolve({rows: []}),
+      state.tailCollection ? state.tailCollection.poll() : Promise.resolve({rows: []})])
       .then(function (res) {
+        if (load !== loadRevision || generation !== liveGeneration) return;
         var added = 0, reset = false, errs = [];
 
         if (res[0].status === "fulfilled") {
@@ -451,17 +686,60 @@
           else if (p.rows.length) push(state.playerRows, p.rows);
           added += p.rows.length;
         } else errs.push("players: " + reason(res[1]));
+        if (res[2].status === "fulfilled") {
+          var b = res[2].value;
+          if (b.reset) { state.blockChangeRows = b.rows; reset = true; }
+          else if (b.rows.length) push(state.blockChangeRows, b.rows);
+          added += b.rows.length;
+        }
+        if (res[3].status === "fulfilled") {
+          var f = res[3].value;
+          if (f.reset) { state.feedEventRows = f.rows; reset = true; }
+          else if (f.rows.length) push(state.feedEventRows, f.rows);
+          added += f.rows.length;
+        }
+        if (res[4].status === "fulfilled") {
+          var q = res[4].value;
+          if (q.reset) { state.collectionRows = q.rows; reset = true; }
+          else if (q.rows.length) push(state.collectionRows, q.rows);
+          added += q.rows.length;
+        }
 
         // A poll failure is not fatal: the tracker may be mid-write or briefly
         // unreachable. Surface it and keep polling -- but still absorb whatever
         // the other source did return.
         state.lastError = errs.join("; ");
-        if (added || reset) rebuild(true);
-        else updateStatus();
+        if (added || reset) return rebuild(true);
+        else advanceLive();
       })
       .then(function () {
-        if (state.live) state.liveTimer = setTimeout(tickLive, state.livePollMs);
+        if (state.live && load === loadRevision && generation === liveGeneration) state.liveTimer = setTimeout(tickLive, state.livePollMs);
       });
+  }
+
+  /* A poll that brought nothing back still moved the clock. The tracker writes no
+     row when a poll finds nothing changed, so during a quiet stretch -- an hour of
+     it, on this server, with a player online the whole time -- the file does not
+     grow and there was previously nothing to advance the cursor: live mode froze
+     on the last row and read it out as if it were the present. Moving the leading
+     edge is cheap and does not touch the model's contents; a full rebuild here
+     would cost ~380 ms every poll to change one number. */
+  function advanceLive() {
+    var m = state.model;
+    if (!m) { updateStatus(); return; }
+    // Snapshotted first: extendLive moves bounds in place, and slideView decides
+    // what to do by comparing the old edge with the new one.
+    var prevBounds = { minMs: m.bounds.minMs, maxMs: m.bounds.maxMs };
+    var prevView = timeline.view();
+    var w = transport.window();
+    if (!m.extendLive(Date.now())) { updateStatus(); return; }
+    transport.setModel(m);                       // re-pins t1 and the cursor if following
+    if (transport.follow && transport.windowFollow) {
+      transport.setWindow(w.t0, m.bounds.maxMs, true,true);
+      slideView(prevBounds, prevView);
+    }
+    renderFast();
+    updateStatus();
   }
 
   function reason(r) { return r.reason && r.reason.message ? r.reason.message : String(r.reason); }
@@ -484,6 +762,8 @@
 
   /* Canvas + a couple of labels: cheap enough to run every frame. */
   function renderFast() {
+    if (applyingModel) return;
+    ensureHistoryRange();
     var w = transport.window();
     var c = transport.cursor;
     map.setWindow(w.t0, w.t1, c);
@@ -511,9 +791,12 @@
      and the same number of click closures per second -- and three of them cannot
      change unless the model does. */
   var lastModelRendered = null, lastWindowRendered = "";
-  var lastTracksBuilt = null;   // model+window+toggle key the tracks were built for
+  var lastTracksBuilt = null;   // data+toggle key the tracks were BUILT for
+  var lastTrackWindow = null;   // window key the built tracks were SLICED for
 
   function renderSlow() {
+    if (applyingModel) return;
+    ensureHistoryRange();
     var m = state.model;
     if (!m) return;
     var w = transport.window(), c = transport.cursor;
@@ -526,46 +809,86 @@
       P.renderEvents($("eventFeed"), m, seek);
     }
 
-    /* Tracks depend on the model AND the window AND the toggle, so they are
-       keyed on all three. They used to be built only inside the model-changed
-       branch above, which meant switching the layer on rebuilt nothing and
-       moving the window rebuilt nothing: whatever had been built at the last
-       model change stayed on screen. That is how the viewer came to show 71
-       tracks while the same data through tools/calibrate.js gave 311 -- the
-       viewer was drawing a stale set, and the calibration panel was correctly
-       reporting "no track" for records that set did not reach.
+    /* THE WINDOW DOES NOT BUILD ANYTHING. Tracks are inferred from the whole
+       log every time (infer.js says why: attribution and the linking are both
+       whole-log arguments), so the build is keyed on the DATA
+       and the toggle, and the window only takes a slice of the result.
+
+       Keyed on the data rather than on m.stamp: the stamp is a fresh Date.now()
+       on every model rebuild, so a live poll that added nothing still relinked
+       the entire log. The last minute of data plus the model's own settings is
+       what the tracks actually depend on. A minute of granularity keeps the
+       layer current without rebuilding for a second of new data -- the same
+       reasoning the old window key used, applied to the thing that changed.
 
        Still only built when the layer is on: linking is O(tiles). */
     var wantTracks = map.get("showTracks");
-    /* Quantised to the minute on purpose. Keying on the raw window made live
-       mode rebuild every poll -- t1 advances continuously, so 300+ tracks were
-       relinked several times a second, the page stopped responding, and the
-       count visibly flickered between rebuilds. A minute of granularity keeps
-       the layer current without relinking for a second of new data. */
+    /* overrideStamp is in the key because an override changes the ANSWER, not
+       the view of it: a pin propagates by elimination through every track it
+       overlaps, so writing one has to relink the log the same way new data
+       does. */
     var trackKey = wantTracks
-      ? (m.stamp + "|" + Math.floor(w.t0 / 60000) + "|" + Math.floor(w.t1 / 60000))
+      ? [m.blocksPerTile, m.mapType, m.renderDelayMs, m.bounds.minMs,
+         Math.floor(m.bounds.maxMs / 60000), m.tiles.length, state.blockChangeRows.length, state.feedEventRows.length, state.overrideStamp, m.stamp,
+         state.historyReady ? w.t0 : "",state.historyReady ? w.t1 : ""].join("|")
       : "";
     if (trackKey !== lastTracksBuilt) {
       lastTracksBuilt = trackKey;
+      lastTrackWindow = null;                 // the slice has to be re-cut
       if (wantTracks) {
-        state.tracks = DV.infer.buildTracks(m, {
-          from: w.t0, to: w.t1, portals: state.portals,
+        state.fullTrackScore = null;
+        var trackOptions = {
+          portals: state.portals,
           // Every map type contributes: the isometric maps fire far more often
           // than the flat one and cover moments it misses entirely.
-          mapConfigs: state.mapConfigs
-        });
-        state.trackScore = DV.infer.scoreTracks(m, state.tracks, { from: w.t0, to: w.t1 });
-        state.trackEvents = DV.infer.linkEvents(state.tracks, m, { portals: state.portals });
-        map.setTracks(state.tracks, state.trackEvents);
+          mapConfigs: state.mapConfigs,
+          overrides: state.overrides.filter(function(o){return o.kind !== "region";})
+        };
+        var work = state.historyReady ? compute.run("historyTracks",{modelOptions:modelOptions(),options:trackOptions,from:w.t0,to:w.t1})
+          : compute ? compute.run("tracks", {model: DV.compute.modelData(m), options: trackOptions})
+          : Promise.resolve().then(function () {
+            var t = DV.infer.buildTracks(m, trackOptions);
+            return {tracks: t, events: DV.infer.linkEvents(t, m, {portals: state.portals, overrides: t.overrides || []})};
+          });
+        work.then(function (result) {
+          if (state.model !== m || lastTracksBuilt !== trackKey || !map.get("showTracks")) return;
+          state.tracks = result.tracks; state.trackEvents = result.events;
+          state.fullTrackScore = result.score || null; state.fullTrackCount = result.totalTracks;
+          lastTrackWindow = null; map.setTracks(state.tracks, state.trackEvents); renderSlow();
+        }).catch(function (e) { state.lastError = "track build: " + (e.message || e); updateStatus(); });
+        state.tracks = null; state.trackEvents = null; map.setTracks(null, null);
+        /* The bound overrides, not the raw records: linkEvents needs the ones
+           already matched to THIS build's tracks, which is what buildTracks
+           hangs on the list it returns. */
       } else {
-        state.tracks = null; state.trackScore = null; state.trackEvents = null; map.setTracks(null, null);
+        state.tracks = null; state.trackEvents = null; map.setTracks(null, null);
       }
-      P.renderTracks($("tracksPanel"), state.tracks, state.trackScore, m, function (tr) {
-        map.centerOn(tr.points[0].tx, tr.points[0].tz, Math.max(map.view().scale, 4));
-        seek(tr.startMs);
-      }, state.trackEvents);
-      $("trackCount").textContent = state.tracks ? state.tracks.length + " found" : "";
     }
+
+    /* The slice: cheap, so it follows the window at the window's own pace.
+       state.tracks is everything the log knows; state.trackView is what this
+       range of time shows of it, and that is what the panels list. */
+    var winKey = wantTracks
+      ? (trackKey + "|" + Math.floor(w.t0 / 60000) + "|" + Math.floor(Math.min(c,w.t1) / 1000)) : "";
+    if (winKey !== lastTrackWindow) {
+      lastTrackWindow = winKey;
+      state.trackView = state.tracks ? DV.infer.tracksInWindow(state.tracks, w.t0, Math.min(c,w.t1)) : null;
+      // Scored against the whole set: a track that began before the window is
+      // still somebody standing there during it, and the roster counts them.
+      state.trackScore = state.tracks
+        ? state.fullTrackScore || DV.infer.scoreTracks(m, state.tracks, { from: w.t0, to: w.t1 }) : null;
+      P.renderTracks($("tracksPanel"), state.trackView, state.trackScore, m, function (tr) {
+        // centerWorld, not centerOn: a track point is in world BLOCKS and
+        // centerOn takes tile coordinates, so this used to jump to eight times
+        // the intended distance from spawn and land nowhere near the track.
+        map.centerWorld(tr.points[0].tx, tr.points[0].tz, Math.max(map.view().scale, 4));
+        seek(tr.startMs);
+      }, (state.tracks && state.tracks.overrides) || []);
+      $("trackCount").textContent = state.trackView
+        ? state.trackView.length + " here / " + (state.fullTrackCount || state.tracks.length) + " total" : "";
+    }
+
+    renderOccupancy(m, w, c);
 
     /* --- cursor-dependent.
        Both feeds run up to the cursor rather than to the end of the window, so
@@ -595,7 +918,9 @@
     if (map.get("showTracks")) {
       $("trackFilterRow").hidden = false;
       var names = {};
-      (state.tracks || []).forEach(function (t) { if (t.player) names[t.player] = 1; });
+      // Names offered for filtering are the ones in view: a datalist of every
+      // player in four days of log is not a filter, it is a phone book.
+      (state.trackView || []).forEach(function (t) { if (t.player) names[t.player] = 1; });
       var dl = $("trackPlayers"), want = Object.keys(names).sort().join("|");
       if (dl.dataset.names !== want) {
         dl.dataset.names = want;
@@ -604,8 +929,20 @@
           var o = document.createElement("option"); o.value = n; dl.appendChild(o);
         });
       }
+      // Resolved against the whole set, not the slice: scrubbing the window past
+      // a selected track should not make the thing you are reading vanish.
       var sel = (state.tracks || []).filter(function (t) { return t.id === state.selectedTrackId; })[0];
-      P.renderTrackDetail($("trackPanel"), sel, state.trackEvents, m, sel ? map.trackHue(sel) : null, seek);
+      showTrackDetail(sel);
+      /* The open crossing is re-found the same way, by its two instants: a live
+         poll relinks the log and every event object is new, so holding the old
+         one would leave the panel describing a build that no longer exists. */
+      if (state.selectedEvent) {
+        var want = state.selectedEvent;
+        var again = (state.trackEvents || []).filter(function (e) {
+          return e.ms === want.ms && e.endMs === want.endMs;
+        })[0];
+        if (again !== want) showEventDetail(again || null);
+      }
     } else {
       $("trackFilterRow").hidden = true;
       $("trackPanel").innerHTML = '<div class="empty">Turn on &ldquo;Player tracks &amp; events&rdquo; to inspect tracks.</div>';
@@ -619,6 +956,90 @@
     renderHeatLegend();
     syncPolitical(false);
     syncRangeInputs();
+  }
+
+  /* ------------------------------------------------- who is where ------ */
+
+  /* Occupancy (occupancy.js) answers "who was likely where" as probabilities.
+     It is built from the data, for the stretches of log the window touches,
+     and cached; the window's trail is fetched when the window changes and the
+     cursor's beliefs (and the picked area's ranking) when the cursor moves.
+     In history mode the worker holds the model and does the work. */
+  var LIVE_OCC_MS = 30000;
+  var occ = { key: "", windowKey: "", inflight: false, again: false, history: null, view: null, cache: null, cacheModel: null, built: null, builtKey: "", builtOpt: "", builtAt: 0, timer: null };
+  function renderOccupancy(m, w, c) {
+    if (!map.get("showOccupancy")) {
+      if (occ.view || occ.key) { occ.key = ""; occ.windowKey = ""; occ.view = null; map.setOccupancy(null); }
+      P.renderOccupancy($("occPanel"), null, occUi());
+      $("occCount").textContent = "";
+      return;
+    }
+    /* The render delay is estimated by the model per two minutes of render
+       time; the reviewer can pin it instead (state.occDelay, seconds). */
+    var occOptions = state.occDelay ? { delayEM: false, delayMedianMs: state.occDelay * 1000, delaySigma: 0.35 } : {};
+    // The public portals (Nelt, nether coordinates): the only places "elsewhere" is entered and left.
+    if (state.portals && state.portals.length) occOptions.portals = state.portals.map(function (p) { return [p.x * 8, p.z * 8]; });
+    var dataKey = [m.tiles.length, m.snapshots.length, Math.floor(m.bounds.maxMs / 60000), state.historyReady ? "h" : "m", state.occDelay || "auto"].join("|");
+    var windowKey = dataKey + "|" + w.t0 + "|" + w.t1;
+    /* Live mode builds on the main thread and every poll brings new data, so
+       a build there (about a second on a fresh tail, growing through a
+       session) is redone at most once per LIVE_OCC_MS; in between the last
+       build answers the cursor and the picked area. A different render-delay
+       choice still rebuilds at once. */
+    var mainThread = !(state.historyReady && compute), optKey = JSON.stringify(occOptions);
+    if (mainThread && occ.built && occ.builtKey !== windowKey && occ.builtOpt === optKey && Date.now() - occ.builtAt < LIVE_OCC_MS) {
+      if (!occ.timer) occ.timer = setTimeout(function () { occ.timer = null; occ.key = ""; renderSlow(); }, LIVE_OCC_MS - (Date.now() - occ.builtAt));
+      windowKey = occ.builtKey;
+    }
+    var key = windowKey + "|" + Math.floor(c / 10000) + "|" + JSON.stringify(state.occArea || null);
+    if (key === occ.key) return;
+    occ.key = key;
+    if (occ.inflight) { occ.again = true; return; }
+    var wantHistory = windowKey !== occ.windowKey, q = { from: w.t0, to: w.t1, cursor: c, area: state.occArea || null, history: wantHistory, maxSteps: 240, occOptions: occOptions };
+    occ.inflight = true;
+    $("occCount").textContent = "computing…";
+    var work = state.historyReady && compute
+      ? compute.run("historyOccupancy", Object.assign({ modelOptions: modelOptions() }, q))
+      : new Promise(function (resolve) {
+          // Main thread (no worker, or not in history mode): yield a frame first.
+          setTimeout(function () {
+            if (occ.builtKey !== windowKey) {
+              if (occ.cacheModel !== m) { occ.cacheModel = m; occ.cache = {}; }
+              occ.built = DV.occupancy.build(m, Object.assign({ from: w.t0, to: w.t1, cache: occ.cache }, occOptions));
+              occ.builtKey = windowKey; occ.builtOpt = optKey; occ.builtAt = Date.now();
+            }
+            var v = DV.occupancy.view(occ.built, { cursor: c, area: q.area, from: w.t0, to: w.t1 });
+            v.history = wantHistory ? occ.built.history(w.t0, w.t1, 240) : null;
+            resolve(v);
+          }, 0);
+        });
+    work.then(function (v) {
+      if (wantHistory) { occ.history = v.history; occ.windowKey = windowKey; }
+      v.history = occ.history;
+      occ.view = v;
+      map.setOccupancy(v);
+      P.renderOccupancy($("occPanel"), v, occUi());
+      $("occCount").textContent = v.now.length ? v.now.length + " online" : "";
+    }).catch(function (e) {
+      state.lastError = "occupancy: " + (e.message || e); updateStatus();
+      $("occCount").textContent = "";
+    }).then(function () {
+      occ.inflight = false;
+      if (occ.again) { occ.again = false; occ.key = ""; renderSlow(); }
+    });
+  }
+  function occUi() {
+    return {
+      colour: function (name) { return map.playerColour(name); },
+      onRadius: function (r) {
+        state.occRadius = r;
+        if (state.occArea) state.occArea = { x: state.occArea.x, z: state.occArea.z, r: r };
+        renderSlow();
+      },
+      onFocus: function (x, z) { map.centerWorld(x, z, Math.max(map.view().scale, 4)); },
+      delaySec: state.occDelay || 0,
+      onDelay: function (sec) { state.occDelay = sec || 0; renderSlow(); }
+    };
   }
 
   /* Force the panels that are otherwise change-gated to redraw (theme switch,
@@ -639,11 +1060,14 @@
       lastTileMs: m && m.tiles.length ? m.tiles[m.tiles.length - 1].tileMs : null,
       windowT0: w.t0, windowT1: w.t1,
       mapConfigKeys: state.mapConfigs ? Object.keys(state.mapConfigs) : null,
-      tracks: state.tracks ? state.tracks.length : 0
+      tracks: state.tracks ? state.tracks.length : 0,
+      tracksInWindow: state.trackView ? state.trackView.length : 0
     };
   };
 
-  function invalidatePanels() { lastModelRendered = null; lastWindowRendered = ""; lastTracksBuilt = null; }
+  function invalidatePanels() {
+    lastModelRendered = null; lastWindowRendered = ""; lastTracksBuilt = null; lastTrackWindow = null;
+  }
 
   function renderHeatLegend() {
     var lg = map.heatLegend();
@@ -669,7 +1093,7 @@
     ramp.className = "legend__ramp";
     lg.bins.forEach(function (b) {
       var i2 = document.createElement("i");
-      i2.style.background = "var(--heat-" + b.bin + ")";
+      i2.style.background = "var(--" + (lg.metric === "recency" ? "decay" : "heat") + "-" + b.bin + ")";
       i2.title = fmtBin(b, lg.metric);
       ramp.appendChild(i2);
     });
@@ -677,16 +1101,14 @@
     var lo = document.createElement("span");
     lo.textContent = "low";
     var hi = document.createElement("span");
-    hi.textContent = lg.metric === "count" ? Math.round(lg.max) + " changes" :
-                     lg.metric === "last" ? "newest" : "hottest";
+    hi.textContent = lg.metric === "count" ? Math.round(lg.max) + " changes" : "hottest";
     root.insertBefore(lo, ramp);
     root.appendChild(hi);
 
     $("heatLegendNote").textContent =
       lg.cells.toLocaleString() + " tiles changed in this window" +
       (lg.metric === "count" ? "; darkest step is " + Math.round(lg.max) + " change(s) on one tile."
-       : lg.metric === "recency" ? "; heat decays with a " + M.fmtDur(map.get("halfLifeMs")) + " half-life from the cursor."
-       : "; brightest is the most recently changed.");
+       : "; each change fades with a " + M.fmtDur(map.get("halfLifeMs")) + " half-life from the cursor; repeated changes add up.");
   }
 
   function fmtBin(b, metric) {
@@ -697,13 +1119,20 @@
   function updateBadge() {
     var m = state.model;
     if (!m) { $("mapBadge").textContent = "no data"; return; }
+    if (state.historyLoading || state.historyRangeLoading) {
+      $("mapBadge").textContent = state.historyRangeLoading ? "Loading selected historical changes…" : "Recent data ready · loading full history…";
+      return;
+    }
     var s = map.status();
     var w = transport.window();
-    var covered = m.covered(transport.cursor);
+    /* Off-time is quoted for the WINDOW, because the lit count next to it is a
+       window figure. Flagging the cursor instant instead put "tracker off"
+       beside a map full of tiles from the rest of the window. */
+    var offWin = m.uncoveredMs(w.t0, w.t1);
     $("mapBadge").innerHTML =
       "<b>" + s.cells.toLocaleString() + "</b> tiles lit &middot; window <b>" + M.fmtDur(w.t1 - w.t0) + "</b>" +
       (s.loading ? " &middot; loading " + s.loading + " image(s)" : "") +
-      (covered ? "" : ' &middot; <span style="color:var(--status-serious)">tracker off at cursor</span>');
+      (offWin > 1000 ? ' &middot; <span style="color:var(--status-serious)">tracker off ' + M.fmtDur(offWin) + " of it</span>" : "");
 
     var warn = $("mapWarn");
     if (s.suppressedImages) {
@@ -715,12 +1144,21 @@
   function updateStatus() {
     var m = state.model;
     if (!m) { setStatus("", "no data"); return; }
-    var rows = state.chunkRows.length + state.playerRows.length;
+    var rows = m.datasetRows ? m.datasetRows.chunks + m.datasetRows.players : state.chunkRows.length + state.playerRows.length;
     if (state.lastError) { setStatus("err", "poll error: " + state.lastError); return; }
+    if (state.historyLoading || state.historyRangeLoading) { setStatus("loading", "loading historical changes…"); return; }
     if (state.live) {
-      setStatus("live", "live · " + m.tiles.length.toLocaleString() + " tiles · to " + M.fmtTime(m.bounds.maxMs));
+      /* Against the newest ROW, never the leading edge -- in live mode the edge
+         is now, and "to <now>" would read as a promise that we have data up to
+         it. Saying how long the file has been silent is the honest version, and
+         it is the thing you want to know when the map has gone quiet. */
+      var quiet = m.bounds.maxMs - m.bounds.dataMaxMs;
+      setStatus("live", "live · " + m.tiles.length.toLocaleString() + " tiles · " +
+        (quiet > Math.max(30000, m.pollMs * 3)
+          ? "nothing new for " + M.fmtDur(quiet)
+          : "to " + M.fmtTime(m.bounds.dataMaxMs)));
     } else {
-      setStatus("", rows.toLocaleString() + " rows · " + m.tiles.length.toLocaleString() + " tiles · " +
+      setStatus("", rows.toLocaleString() + " rows · " + (m.globalTileCount || m.tiles.length).toLocaleString() + " tiles · " +
         m.snapshots.length + " samples");
     }
   }
@@ -734,6 +1172,17 @@
   function updateSourceNote() {
     var bits = [];
     bits.push("Loaded from " + (state.loadedFrom || "nothing yet") + ".");
+    if (state.auxiliaryFiles.length) bits.push("Ignored " + state.auxiliaryFiles.length + " auxiliary log file(s).");
+    /* Which part of the log is in memory. A viewer showing the last few hours
+       of a month-long file looks exactly like one showing the whole thing --
+       same map, same panels, no gaps -- so it has to say which it is, or every
+       "nothing happened here" is unfalsifiable. */
+    if (state.partialLoad && !state.historyComplete) {
+      bits.push(state.historyLoading ? "Recent data is ready; complete tile history and correlations are loading in the background." :
+        "Showing the recent end of the logs. Use Load earlier to retry older history.");
+    } else if (state.partialLoad && state.historyComplete) {
+      bits.push("Full history is loaded for correlations. The window and cursor only filter what is displayed.");
+    }
     /* Three states, because the first poll deliberately sends no Range header and
        so cannot tell us anything: null = not yet probed. */
     if (state.tailChunks) {
@@ -805,7 +1254,30 @@
     $("calPickHint").className = "cal__status";
   }
 
+  /* One armed pick, two things that can be waiting for it. A pending track move
+     takes it: that mode was armed from the track panel and the calibration form
+     was never involved, so filling its X/Z boxes instead would be answering a
+     question nobody asked. */
   function calPicked(pt, blocksPerPixel) {
+    if (state.reattachPending) { finishReattach(pt); return; }
+    if (state.movePending) {
+      var pend = state.movePending;
+      state.movePending = null;
+      var existing = movesFor(pend.track).filter(function (b) { return b.point === pend.point; })[0];
+      writeOverride({
+        id: existing ? existing.id : null, kind: "move", scope: "point",
+        ms: pend.point.ms,
+        // The anchor stays the MEASURED centroid even when re-moving an already
+        // moved point -- otherwise each correction re-anchors to the last
+        // correction and the record slowly walks away from the data it names.
+        ax: pend.point.ex === undefined ? pend.point.tx : pend.point.ex,
+        az: pend.point.ez === undefined ? pend.point.tz : pend.point.ez,
+        x: Math.round(pt.x), z: Math.round(pt.z),
+        skewMs: state.model ? state.model.skew.ms : 0,
+        delayMs: state.model ? state.model.renderDelayMs : 0
+      }, function () {});
+      return;
+    }
     $("calPick").classList.remove("is-armed");
     $("calX").value = String(Math.round(pt.x));
     $("calZ").value = String(Math.round(pt.z));
@@ -916,26 +1388,23 @@
       return;
     }
     var tracksReady = !!(state.tracks && state.tracks.length);
-    /* Tracks are only built for the VISIBLE window, so a record outside it has
-       nothing to be compared against -- and saying "no track" for one would
-       blame the model for a time it was never asked about. Worse, a record just
-       outside can still collide with an unrelated track that happens to overlap
-       the tolerance, which is where a 5270b error came from. */
-    var win = transport.window();
+    /* EVERY record is scored, wherever the window happens to be sitting. This
+       used to skip anything outside the visible range, because that was the only
+       range tracks existed for; now they are built from the whole log, so a
+       record from Tuesday has the Tuesday track to be compared against and
+       "outside window" would be hiding an answer we have. Scrolling the timeline
+       is not supposed to change the model's marks. */
     var html = "";
     for (var i = 0; i < calRecords.length; i++) {
       var r = calRecords[i];
-      var mp = (!win || r.ms < win.t0 || r.ms > win.t1) ? null : calModelPos(r);
+      var mp = calModelPos(r);
       var e = mp ? Math.hypot(mp.x - r.x, mp.z - r.z) : NaN;
       /* "tracks off" and "no track" mean different things: one is a view
          setting, the other is the model failing to place a player it should
          have. Reporting both as "no track" made a switched-off layer look like
          a modelling failure. */
       var cls = !isFinite(e) ? "is-none" : (e < 32 ? "is-near" : (e < 96 ? "is-mid" : "is-far"));
-      var outside = !win || r.ms < win.t0 || r.ms > win.t1;
-      if (outside) { cls = "is-none"; }
-      var txt = outside ? "outside window"
-              : isFinite(e) ? Math.round(e) + "b off"
+      var txt = isFinite(e) ? Math.round(e) + "b off"
               : (tracksReady ? "no track" : "tracks off");
       html += '<div class="cal__rec">' +
         '<span class="t">' + P.esc(M.fmtTime(r.ms)) + "</span>" +
@@ -1032,6 +1501,12 @@
   }
   function selectTile(info) {
     selected = info ? { tx: info.tx, tz: info.tz } : null;
+    // With probabilities on, a click also asks "who was likely here".
+    if (info && map.get("showOccupancy")) {
+      state.occArea = { x: (info.world.x0 + info.world.x1) / 2, z: (info.world.z0 + info.world.z1) / 2, r: state.occRadius || 64 };
+      $("occGroup").open = true;
+      renderSlow();
+    }
     $("tileGroup").open = true;
     attachHeight(info, state.model);
     P.renderTileDetail($("tilePanel"), info, state.model, transport.cursor, seek);
@@ -1090,7 +1565,17 @@
       }
       html += '<div class="tip__r"><span>Sampled</span><b>' + M.fmtTime(p.snapshot.ms) + "</b></div>";
     }
-    if (p.gap) html += '<div class="tip__r" style="color:var(--status-serious)"><span>▲ tracker not running</span></div>';
+    /* Say which of the three it is. "Not running" is a claim that nothing here
+       was recorded, so it may only be made about a bucket that is unrecorded
+       end to end -- a bucket the tracker was up for part of gets the partial
+       line, and its bar is real for that part. */
+    if (p.gap) {
+      html += '<div class="tip__r" style="color:var(--status-serious)"><span>▲ tracker not running</span></div>';
+      if (p.tiles) html += '<div class="tip__r" style="color:var(--status-warning)"><span>⚠ changes here were logged outside any run</span></div>';
+    } else if (p.offMs > 0) {
+      html += '<div class="tip__r" style="color:var(--status-warning)"><span>▲ partly recorded</span><b>' +
+        M.fmtDur(p.offMs) + " off</b></div>";
+    }
     if (p.outage) {
       html += '<div class="tip__r" style="color:' + (p.outage.lossy ? "var(--status-critical)" : "var(--status-warning)") +
         '"><span>' + (p.outage.lossy ? "✖ tiles lost" : "⚠ poll outage, recovered") +
@@ -1122,15 +1607,22 @@
       onTrackSelect: function (tr) {
         state.selectedTrackId = tr.id;
         $("trackGroup").open = true;
-        P.renderTrackDetail($("trackPanel"), tr, state.trackEvents, state.model, map.trackHue(tr), seek);
+        showTrackDetail(tr);
       },
+      onEventSelect: showEventDetail,
       onPickPoint: calPicked,
+      onRegionSelect: function(r){regionUI.selected(r);},
+      onRegionCancel: function(){regionUI.cancelDraw();},
       onView: function () { updateBadge(); }
     });
 
     timeline = DV.createTimeline($("timeCanvas"), {
       onCursor: function (ms) { transport.setCursor(ms); },
       onWindow: function (a, b) { transport.setWindow(a, b, true); },
+      onInteraction: function (kind) {
+        transport.pause();
+        if (kind !== "cursor") transport.setFollow(false);
+      },
       onViewChange: function () { renderFast(); },
       onResetView: function () {
         var b = state.model ? state.model.bounds : null;
@@ -1175,6 +1667,7 @@
       tileKinds: s.tileKinds || "all",
       showPortals: !!s.showPortals,
       showTracks: !!s.showTracks,
+      showOccupancy: !!s.showOccupancy,
       trackFilter: s.trackFilter || ""
     });
     if (typeof s.speedIdx === "number") transport.setSpeedIndex(s.speedIdx);
@@ -1187,6 +1680,15 @@
     bindDrop();
     bindMobile();
     bindTimeToggle();
+    function regionRecords(list) { state.overrides=list;regionUI.refresh(list);return list; }
+    regionUI=DV.regions.create($("regionPanel"),{
+      map:map,window:function(){return transport.window();},cursor:function(){return transport.cursor;},
+      showMap:function(){ $("mtabs").querySelector('[data-view="map"]').click(); },
+      showControls:function(){ $("regionGroup").open=true;$("mtabs").querySelector('[data-view="side"]').click(); },
+      show:function(r){transport.setWindow(r.ms,r.bMs,true);transport.setCursor(r.bMs);map.fitRegion(r);},
+      save:function(r){return DV.overrides.save(r).then(regionRecords);},
+      remove:function(id){return DV.overrides.remove(id).then(regionRecords);}
+    });
     applyTimeModeHints();
 
     applyCompact();
@@ -1225,12 +1727,300 @@
     DV.app = {
       map: map, timeline: timeline, transport: transport, state: state,
       renderFast: renderFast, renderSlow: renderSlow, rebuild: rebuild,
+      // Open a track's panel without hunting for it on the map. Clicking a
+      // 60s-slice path at low zoom is fiddly, and the panel is where the
+      // override controls live.
+      showTrack: function (tr) { state.selectedTrackId = tr.id; $("trackGroup").open = true; showTrackDetail(tr); },
       flush: function () { map.resize(); map.flush(); timeline.flush(); renderFast(); renderSlow(); }
     };
+
+    /* Before the data, deliberately. An override is an input to the build, so
+       arriving after it would show the reviewer their own log with their own
+       answers missing and then rewrite it under them a moment later. This
+       resolves to the empty list on any failure -- the page reads fine without
+       a store, it just cannot remember a new answer. */
+    DV.overrides.load().then(function (list) {
+      state.overrides = list;
+      if(regionUI)regionUI.refresh(list);
+      state.overrideStamp++;
+      if (state.tracks) rebuild();          // data beat us here; relink with them
+    }).catch(function (e) {
+      state.overrideError = e && e.message ? e.message : String(e);
+    });
 
     // Try the server first; the picker only appears if that fails.
     if (location.protocol === "http:" || location.protocol === "https:") loadFromServer();
     else { showDrop(); updateSourceNote(); }
+  }
+
+  /* ------------------------------------------------------ track overrides -- */
+
+  /* Write one, then relink. The rebuild is not cosmetic: assign() strips the
+     pinned name from every track that overlaps in time, so one answer can
+     resolve its neighbours, and that only happens by running the attribution
+     again. */
+  function writeOverride(rec, done) {
+    DV.overrides.save(rec).then(function (list) {
+      state.overrides = list;
+      if(regionUI)regionUI.refresh(list);
+      state.overrideError = "";
+      state.overrideStamp++;
+      rebuild();
+      reselectAt(rec.ms, rec.ax, rec.az);
+      if (done) done(null);
+    }).catch(function (e) {
+      state.overrideError = e && e.message ? e.message : String(e);
+      if (done) done(state.overrideError);
+      renderSlow();
+    });
+  }
+
+  function clearOverride(id, done) {
+    // Where it was, before it stops existing -- so the panel can stay on the
+    // track the answer was removed from rather than jumping elsewhere.
+    var gone = (state.overrides || []).filter(function (o) { return o.id === id; })[0];
+    DV.overrides.remove(id).then(function (list) {
+      state.overrides = list;
+      if(regionUI)regionUI.refresh(list);
+      state.overrideError = "";
+      state.overrideStamp++;
+      rebuild();
+      if (gone) reselectAt(gone.ms, gone.ax, gone.az);
+      if (done) done(null);
+    }).catch(function (e) {
+      state.overrideError = e && e.message ? e.message : String(e);
+      if (done) done(state.overrideError);
+      renderSlow();
+    });
+  }
+
+  /* The override attached to a track right now, by kind. The bound list is
+     rebuilt every relink, so this is always asked of the current build rather
+     than remembered on the side. */
+  function overrideFor(tr, kind) {
+    var bound = (state.tracks && state.tracks.overrides) || [];
+    for (var i = 0; i < bound.length; i++) {
+      if (bound[i].track === tr && bound[i].kind === kind) return bound[i];
+    }
+    return null;
+  }
+
+  /* A relink renumbers tracks, so a selection held as an id can land on a
+     different path -- the same trap the store itself is built to avoid. Re-find
+     it the way an override is re-found: by the moment and the place. */
+  function reselectAt(ms, ax, az) {
+    var best = null, bd = Infinity;
+    (state.tracks || []).forEach(function (tr) {
+      tr.points.forEach(function (p) {
+        if (p.ms !== ms) return;
+        var d = Math.hypot((p.ex === undefined ? p.tx : p.ex) - ax,
+                           (p.ez === undefined ? p.tz : p.ez) - az);
+        if (d < bd) { bd = d; best = tr; }
+      });
+    });
+    if (!best) return;
+    state.selectedTrackId = best.id;
+    showTrackDetail(best);
+  }
+
+  function movesFor(tr) {
+    return ((state.tracks && state.tracks.overrides) || [])
+      .filter(function (b) { return b.track === tr && b.kind === "move"; });
+  }
+
+  /* Which position a "move" would correct: the one the cursor is nearest, so
+     the answer follows the timeline the reviewer is already scrubbing rather
+     than making them pick out of a list of twenty-two identical rows. */
+  function pointNearCursor(tr) {
+    if (!tr || !tr.points.length) return null;
+    var c = transport ? transport.cursor : tr.points[0].ms, best = null, bd = Infinity;
+    tr.points.forEach(function (p) {
+      var d = Math.abs(p.ms - c);
+      if (d < bd) { bd = d; best = p; }
+    });
+    return best;
+  }
+
+  /* One place builds the track panel, because it needs six things wired to it
+     and two call sites used to build it with two of them. */
+  function showTrackDetail(tr) {
+    if (!tr) {
+      P.renderTrackDetail($("trackPanel"), null, null, state.model, null, seek);
+      return;
+    }
+    var anchor = function (rec) {
+      /* Anchored on the point, not on the track: tr.id is a build-local
+         counter. What is stored is a moment and a place, and infer.js re-finds
+         the track from them on every relink. */
+      var p = rec.point;
+      return {
+        id: rec.id, kind: rec.kind, scope: rec.scope,
+        ms: p.ms, ax: p.ex === undefined ? p.tx : p.ex, az: p.ez === undefined ? p.tz : p.ez,
+        player: rec.player || "", note: rec.note || "", x: rec.x, z: rec.z,
+        skewMs: state.model ? state.model.skew.ms : 0,
+        delayMs: state.model ? state.model.renderDelayMs : 0
+      };
+    };
+    var firstPoint = tr.points[0];
+    var pin = overrideFor(tr, "player"), bias = overrideFor(tr, "likely");
+    P.renderTrackDetail($("trackPanel"), tr, state.trackEvents, state.model, map.trackHue(tr), seek, {
+      pin: pin, bias: bias, moves: movesFor(tr),
+      backend: DV.overrides.backend(), error: state.overrideError,
+      movePoint: pointNearCursor(tr),
+      onSet: function (name, done, note) {
+        writeOverride(anchor({ id: pin ? pin.id : null, kind: "player", scope: "track",
+                               point: firstPoint, player: name,note:note }), done);
+      },
+      onLikely: function (name, done, note) {
+        writeOverride(anchor({ id: bias ? bias.id : null, kind: "likely", scope: "track",
+                               point: firstPoint, player: name,note:note }), done);
+      },
+      onClear: function (id, done) { clearOverride(id, done); },
+      onMove: function (point) { armMove(tr, point); },
+      onOpenEvent: showEventDetail
+    });
+  }
+
+  /* ------------------------------------------------------ crossings -------- */
+
+  /* A crossing is anchored at both ends, on the two POINTS the jump runs
+     between -- the same moment-and-place anchoring a track override uses, twice.
+     The measured centroid is used even where a point has been moved by hand, so
+     one correction does not re-anchor another. */
+  function crossingAnchor(ev, extra) {
+    var from = pointOfTrack(ev.fromTrack, ev.ms), to = pointOfTrack(ev.toTrack, ev.endMs);
+    if (!from || !to) return null;
+    var rec = {
+      scope: "pair",
+      ms: from.ms, ax: from.ex === undefined ? from.tx : from.ex,
+      az: from.ez === undefined ? from.tz : from.ez,
+      bMs: to.ms, bx: to.ex === undefined ? to.tx : to.ex,
+      bz: to.ez === undefined ? to.tz : to.ez,
+      player: ev.player || "",
+      skewMs: state.model ? state.model.skew.ms : 0,
+      delayMs: state.model ? state.model.renderDelayMs : 0
+    };
+    for (var k in extra) rec[k] = extra[k];
+    return rec;
+  }
+
+  function pointOfTrack(id, ms) {
+    var tr = (state.tracks || []).filter(function (t) { return t.id === id; })[0];
+    if (!tr) return null;
+    for (var i = 0; i < tr.points.length; i++) if (tr.points[i].ms === ms) return tr.points[i];
+    return null;
+  }
+
+  function showEventDetail(ev) {
+    state.selectedEvent = ev || null;
+    if (ev) { map.selectEvent(ev); $("eventGroup").open = true; }
+    P.renderEventDetail($("eventPanel"), ev, state.model, {
+      backend: DV.overrides.backend(),
+      onGo: function (ms, wx, wz) {
+        seek(ms);
+        map.centerWorld(wx, wz, Math.max(map.view().scale, 4));
+      },
+      onFit: function (e) {
+        map.fitWorld(e.fromTx, e.fromTz, e.toTx, e.toTz);
+        // The cursor has to clear the ARRIVAL or the far end is not drawn yet:
+        // the map only draws a crossing once the cursor is past its start, and
+        // fitting to something invisible is the complaint, not the fix.
+        if (transport.cursor < e.endMs) seek(e.endMs + 1000);
+      },
+      onOpenTrack: function (id) {
+        var tr = (state.tracks || []).filter(function (t) { return t.id === id; })[0];
+        if (tr) { state.selectedTrackId = tr.id; $("trackGroup").open = true; showTrackDetail(tr); }
+      },
+      onLink: function (e, mech, done) {
+        var rec = crossingAnchor(e, { id: e.overrideId || null, kind: "link", mech: mech });
+        if (!rec) { done("could not anchor this crossing"); return; }
+        writeOverride(rec, function (err) { if (!err) reopenEvent(rec); done(err); });
+      },
+      onUnlink: function (e, done) {
+        var rec = crossingAnchor(e, { id: e.overrideId || null, kind: "unlink" });
+        if (!rec) { done("could not anchor this crossing"); return; }
+        writeOverride(rec, function (err) { if (!err) reopenEvent(rec); done(err); });
+      },
+      onClear: function (id, done) {
+        var e = state.selectedEvent;
+        clearOverride(id, function (err) { if (!err) reopenEvent(e && crossingAnchor(e, {})); done(err); });
+      },
+      onMoveEnd: function (e, which) {
+        var pt = which === "from" ? pointOfTrack(e.fromTrack, e.ms) : pointOfTrack(e.toTrack, e.endMs);
+        var tr = (state.tracks || []).filter(function (t) {
+          return t.id === (which === "from" ? e.fromTrack : e.toTrack); })[0];
+        if (!pt || !tr) return;
+        armMove(tr, pt);
+      },
+      onReattach: function (e, which) { armReattach(e, which); }
+    });
+  }
+
+  /* Re-attaching an end: the next click picks a PATH, and the end moves to that
+     path's near edge -- its last point when you are re-pointing the departure,
+     its first when you are re-pointing the arrival, because that is where a
+     crossing meets a path. The other end stays exactly where it was, so this
+     says "it went there instead", not "here is a different jump". */
+  function armReattach(ev, which) {
+    state.reattachPending = { ev: ev, which: which };
+    map.setPickMode(true);
+  }
+
+  function finishReattach(pt) {
+    var pend = state.reattachPending;
+    state.reattachPending = null;
+    var tr = map.trackAt(pt.x, pt.z);
+    if (!tr) {
+      state.overrideError = "no path under that click -- pick the line you mean";
+      showEventDetail(state.selectedEvent);
+      return;
+    }
+    var ev = pend.ev;
+    var keepFrom = pend.which === "to";
+    var fromPoint = keepFrom ? pointOfTrack(ev.fromTrack, ev.ms) : tr.points[tr.points.length - 1];
+    var toPoint = keepFrom ? tr.points[0] : pointOfTrack(ev.toTrack, ev.endMs);
+    if (!fromPoint || !toPoint) { state.overrideError = "could not anchor that end"; renderSlow(); return; }
+    if (toPoint.ms <= fromPoint.ms) {
+      /* A crossing goes forward. Picking a path that ENDS before the other end
+         starts is a real mistake worth naming -- silently swapping the ends
+         would record a journey the reviewer did not describe. */
+      state.overrideError = "that path is on the wrong side in time -- the arrival has to come after the departure";
+      showEventDetail(ev);
+      return;
+    }
+    var anchor = function (p) { return {
+      ms: p.ms, x: p.ex === undefined ? p.tx : p.ex, z: p.ez === undefined ? p.tz : p.ez }; };
+    var A = anchor(fromPoint), B = anchor(toPoint);
+    writeOverride({
+      id: ev.overrideId || null, kind: "link", scope: "pair",
+      ms: A.ms, ax: A.x, az: A.z, bMs: B.ms, bx: B.x, bz: B.z,
+      mech: ev.byHand ? ev.kind : "unknown",
+      player: ev.player || "",
+      note: ev.byHand ? "" : "re-attached",
+      skewMs: state.model ? state.model.skew.ms : 0,
+      delayMs: state.model ? state.model.renderDelayMs : 0
+    }, function (err) {
+      if (!err) reopenEvent({ ms: A.ms, bMs: B.ms });
+    });
+  }
+
+  /* After a relink the event objects are new, so the open panel has to be
+     re-found the way everything else is: by when it left and when it arrived. */
+  function reopenEvent(rec) {
+    if (!rec) { showEventDetail(null); return; }
+    var found = (state.trackEvents || []).filter(function (e) {
+      return e.ms === rec.ms && e.endMs === rec.bMs;
+    })[0];
+    showEventDetail(found || null);
+  }
+
+  /* Repositioning reuses the armed pick the calibration entry already uses: a
+     deliberate mode with a crosshair, rather than a drag -- the canvas owns
+     dragging for panning, and a mode you have to arm cannot be entered by
+     accident on a map you were only trying to move. */
+  function armMove(tr, point) {
+    state.movePending = { track: tr, point: point };
+    map.setPickMode(true);
   }
 
   /* Layout density follows the same breakpoints the stylesheet uses. Landscape
@@ -1275,6 +2065,7 @@
     $("showPortals").checked = map.get("showPortals");
     $("showPolitical").checked = !!state.politicalOn;
     $("showTracks").checked = map.get("showTracks");
+    $("showOccupancy").checked = map.get("showOccupancy");
     $("trackFilter").value = map.get("trackFilter") || "";
     $("halfLife").value = Math.round(map.get("halfLifeMs") / 1000);
     $("halfLifeVal").textContent = M.fmtDur(map.get("halfLifeMs"));
@@ -1352,6 +2143,7 @@
     });
 
     $("loadBtn").addEventListener("click", showDrop);
+    $("historyBtn").addEventListener("click", startBackfill);
     $("reloadBtn").addEventListener("click", function () {
       state.dataBase = $("dataBase").value.trim() || "../data";
       applyDataBase();
@@ -1424,6 +2216,10 @@
       map.set({ showTracks: this.checked });
       invalidatePanels(); renderSlow(); saveSettings();
     });
+    $("showOccupancy").addEventListener("change", function () {
+      map.set({ showOccupancy: this.checked });
+      renderSlow(); saveSettings();
+    });
     $("trackFilter").addEventListener("input", function () {
       map.set({ trackFilter: this.value.trim() });
       saveSettings();
@@ -1445,6 +2241,8 @@
     document.addEventListener("keydown", function (ev) {
       if (ev.key === "Escape" && map.pickMode()) {
         map.setPickMode(false);
+        state.movePending = null;
+        state.reattachPending = null;
         $("calPick").classList.remove("is-armed");
         $("calPickHint").textContent = "";
       }
@@ -1533,7 +2331,7 @@
       if (ev.ctrlKey || ev.metaKey) return;
 
       var big = ev.shiftKey ? 25 : 1;
-      var kinds = ev.altKey ? ["join", "leave"] : null;
+      var kinds = ev.altKey ? ["join", "leave", "resume"] : null;
 
       switch (ev.key) {
         case "ArrowRight": transport.pause(); transport.step(1, big, kinds); break;

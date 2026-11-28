@@ -1,0 +1,66 @@
+# A first, deliberately plain scenario: what the tracker is SUPPOSED to be good
+# at, so a failure here is a failure at the easy case.
+#
+# One player alone for the first stretch (the only situation the old attribution
+# could ever resolve confidently), then a second joins far away, then a third
+# stands next to the second -- which is the case the position estimate cannot
+# separate and the scorer needs to say so about.
+#
+# Distances are chosen against the signal, not for tidiness: the load disc is
+# about 86 blocks across, so two players 1,000 blocks apart are unambiguous,
+# and two 40 blocks apart are one disc and must not be reported as two.
+durationSec: 900
+# The world is made before anybody walks on it. Chunk generation is the loudest
+# thing a player can do to the map -- roughly thirty times more render work than
+# Dynmap can keep up with -- and it drowns out everything else being measured.
+# A long-lived server does not generate ground under its players; it renders
+# block edits on ground that already exists, and that is what this measures.
+# 12 chunks either side of the route covers the view distance the players carry.
+pregenRadius: 12
+# Long enough for the pre-generation burst to render out before anyone joins.
+warmupSec: 240
+
+actors:
+  alpha:
+    name: Alpha
+    joinSec: 0
+    leaveSec: 900
+    startX: 200
+    startZ: 200
+    legs:
+      # Straight line through ungenerated terrain: every chunk is new, so this
+      # is the strongest signal the tracker will ever get.
+      - {type: walk, x: 900, z: 200, speed: 4.3}
+      # Standing still produces nothing at all. The track should END here, and
+      # the scorer checks that the tracker does not invent movement.
+      - {type: stand, sec: 180}
+      # Mining fires block events without moving: renders in one place.
+      - {type: mine, sec: 120, period: 4}
+      - {type: sprint, x: 900, z: 900, speed: 5.6}
+      - {type: stand, sec: 60}
+
+  bravo:
+    name: Bravo
+    joinSec: 240
+    leaveSec: 900
+    startX: -800
+    startZ: -800
+    legs:
+      - {type: walk, x: -200, z: -800, speed: 4.3}
+      - {type: stand, sec: 120}
+      - {type: build, sec: 90, period: 4}
+      - {type: walk, x: -200, z: -300, speed: 4.3}
+
+  charlie:
+    # Joins beside Bravo, 40 blocks away -- inside one load disc. Two players
+    # here are one blob of renders, and the honest answer is "two candidates,
+    # cannot separate", not a confident name.
+    name: Charlie
+    joinSec: 420
+    leaveSec: 780
+    startX: -760
+    startZ: -840
+    legs:
+      - {type: stand, sec: 60}
+      - {type: walk, x: -240, z: -840, speed: 4.3}
+      - {type: mine, sec: 60, period: 3}
